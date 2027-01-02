@@ -60,6 +60,14 @@ class HeldWorkoutTest {
         clear()
     }
 
+    /** Pauses with the weight read as off just now, as the motor streams it. */
+    private suspend fun CoachRepoHarness.pause() {
+        val shown = repo.latestTelemetryFrame()
+        sendLocalFrame(shown.targetWeightLb, shown.profileMode, shown.modifierPct, shown.accessory)
+        until("the weight reads off") { repo.workoutScreenMayChange() }
+        repo.holdWorkout()
+    }
+
     private suspend fun CoachRepoHarness.lift(lb: Double, reps: Int) {
         fun frame(on: Boolean, n: Int) = repo.handleLocalTelemetryFrame(TelemetryFrame(weightEnabled = on, repCount = n, targetWeightLb = lb))
         frame(false, 0)
@@ -89,7 +97,7 @@ class HeldWorkoutTest {
         motorAt(5.0)
         startRoutine()
         doSet(next = next)
-        repo.holdWorkout()
+        pause()
         until("held") { repo.heldWorkouts.value.size == 1 && repo.uiStateFlow.value.routineSteps.isEmpty() }
         settle()
         return repo.heldWorkouts.value.single()
@@ -146,7 +154,7 @@ class HeldWorkoutTest {
         doSet(next = 1)
         val session = repo.localEngine.getSessionState().activeSessionId!!
 
-        repo.holdWorkout()
+        pause()
         repo.switchUser("u-blake")
         until("blake in") { repo.uiStateFlow.value.activeUser?.id == "u-blake" }
         val held = repo.heldWorkouts.value.single()
@@ -195,7 +203,7 @@ class HeldWorkoutTest {
     fun `a workout stepped away from before its first set is picked up at the first set`() = paused {
         motorAt(5.0)
         startRoutine()
-        repo.holdWorkout()
+        pause()
         until("held") { repo.heldWorkouts.value.size == 1 && repo.uiStateFlow.value.routineSteps.isEmpty() }
         settle()
         repo.resumeHeldWorkout(repo.heldWorkouts.value.single())
@@ -209,7 +217,7 @@ class HeldWorkoutTest {
             motorAt(5.0)
             startRoutine()
             doSet(next = 1)
-            repo.holdWorkout()
+            pause()
             until("held") { repo.heldWorkouts.value.size == 1 && repo.uiStateFlow.value.routineSteps.isEmpty() }
             settle()
             return repo.heldWorkouts.value.single()
@@ -266,7 +274,7 @@ class HeldWorkoutTest {
         logFromPhone(set = 1)
         assertEquals(0, repo.uiStateFlow.value.currentStepIdx)
         motorAt(40.0)
-        repo.holdWorkout()
+        pause()
         until("held") { repo.heldWorkouts.value.size == 1 }
         assertEquals(1, repo.heldWorkouts.value.single().stepIdx)
     }
@@ -279,7 +287,7 @@ class HeldWorkoutTest {
         doSet(next = 2)
         val session = repo.localEngine.getSessionState().activeSessionId!!
         logFromPhone(set = 3)
-        repo.holdWorkout()
+        pause()
         until("done") { repo.uiStateFlow.value.routineSteps.isEmpty() }
         until("saved") { runBlocking { repo.localEngine.db.getSessionWithLogs(session)?.completedAt != null } }
         assertTrue(repo.heldWorkouts.value.isEmpty())
@@ -291,12 +299,12 @@ class HeldWorkoutTest {
         motorAt(5.0)
         startRoutine()
         doSet(next = 1)
-        repo.holdWorkout()
+        pause()
         until("held") { repo.heldWorkouts.value.size == 1 && repo.uiStateFlow.value.routineSteps.isEmpty() }
         val older = repo.heldWorkouts.value.single()
         settle()
         startRoutine()
-        repo.holdWorkout()
+        pause()
         until("newer held") { repo.heldWorkouts.value.single().sessionId != older.sessionId }
         until("older saved") { runBlocking { repo.localEngine.db.getSessionWithLogs(older.sessionId)?.completedAt != null } }
         until("free") { repo.uiStateFlow.value.routineSteps.isEmpty() }
@@ -323,12 +331,13 @@ class HeldWorkoutTest {
         repo.logCompletedSet(5)
         until("Side 1 saved") { runBlocking { repo.localEngine.db.getSessionWithLogs(session)!!.setLogs.size == 1 } }
         motorAt(15.0, "ROPE")
-        repo.holdWorkout()
+        pause()
         until("held") { repo.heldWorkouts.value.size == 1 && repo.uiStateFlow.value.routineSteps.isEmpty() }
         settle()
         motorAt(5.0)
         repo.resumeHeldWorkout(repo.heldWorkouts.value.single())
         until("resumed") { repo.uiStateFlow.value.currentStepIdx == 1 && repo.heldWorkouts.value.isEmpty() }
+        awaitCommand("set_weight")
         assertEquals(listOf(15.0), weights())
         assertEquals("ROPE", repo.uiStateFlow.value.let { it.accessoryFor(it.activeExercise!!, it.currentStep) })
     }
@@ -342,7 +351,7 @@ class HeldWorkoutTest {
         until("Blake is up") { repo.uiStateFlow.value.activeUser?.id == "u-blake" }
         settle()
         assertEquals(1, repo.uiStateFlow.value.currentStepIdx)
-        repo.holdWorkout()
+        pause()
         until("held") { repo.heldWorkouts.value.size == 1 && repo.uiStateFlow.value.routineSteps.isEmpty() }
         settle()
         motorAt(5.0)
@@ -373,5 +382,20 @@ class HeldWorkoutTest {
         settle()
         assertTrue(repo.heldWorkouts.value.isEmpty())
         assertTrue(repo.uiStateFlow.value.routineSteps.isNotEmpty())
+    }
+
+    @Test
+    fun `nothing is put aside on an old reading that the weight is off`() = paused {
+        motorAt(5.0)
+        startRoutine()
+        motorAt(40.0)
+        delay(1_200) // nothing from the motor since
+        repo.holdWorkout()
+        awaitMessage("Not paused: the weight isn't confirmed off yet")
+        settle()
+        assertTrue(repo.heldWorkouts.value.isEmpty())
+        assertTrue(repo.uiStateFlow.value.routineSteps.isNotEmpty())
+        pause()
+        until("held") { repo.heldWorkouts.value.size == 1 }
     }
 }

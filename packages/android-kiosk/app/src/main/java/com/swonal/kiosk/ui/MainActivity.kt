@@ -1423,8 +1423,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnRepPlus.setOnClickListener { repo.adjustSetReps(+1) }
         binding.btnCancelAutoComplete.setOnClickListener { repo.cancelAutoComplete() }
         binding.btnFinishWorkout.setOnClickListener {
-            // Under load it ends the workout at once, as it always did: that turns the weight off
-            if (repo.isWeightCurrentlyEngaged()) repo.finishWorkout()
+            // Under load it ends the workout at once, as it always did: that turns the weight off. So do two people taking turns.
+            if (repo.isWeightCurrentlyEngaged() || repo.uiStateFlow.value.sessionState.partnerModeEnabled) repo.finishWorkout()
             else showDialogOnce("end_workout") { EndWorkoutDialog.forShown(repo.uiStateFlow.value) }
         }
         binding.btnModeStandard.setOnClickListener { repo.setDynamicMode("standard") }

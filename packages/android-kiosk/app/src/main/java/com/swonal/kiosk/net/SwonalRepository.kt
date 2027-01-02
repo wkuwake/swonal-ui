@@ -3513,8 +3513,11 @@ class SwonalRepository(
      * takes a current reading that the weight is off ([workoutScreenMayChange]).
      */
     private fun sideSwitchHeldNow(): Boolean =
-        loadBlockedNow() || serverExerciseHeldNow() ||
-            ((motorLinkSeenAtMs > 0L || localDaemonExpected()) && !workoutScreenMayChange())
+        loadBlockedNow() || serverExerciseHeldNow() || weightOffUnconfirmedNow()
+
+    /** No current reading says the weight is off, with a motor seen this run or a daemon on this Tonal that should answer. */
+    private fun weightOffUnconfirmedNow(): Boolean =
+        (motorLinkSeenAtMs > 0L || localDaemonExpected()) && !workoutScreenMayChange()
 
     /** For tests: the exercise a server session_state named that waits for the weight to go off, if any. */
     internal fun heldServerExerciseForTest(): String? = synchronized(telemetryLock) { heldServerExercise?.exerciseId }
@@ -14243,12 +14246,16 @@ class SwonalRepository(
 
     /**
      * Pauses the routine shown at its set, and nothing of it runs on, its rest included. Nothing changes while
-     * the weight is (or may be) on. [sessionId]: as in [finishWorkout].
+     * the weight is (or may be) on ([weightOffUnconfirmedNow]). [sessionId]: as in [finishWorkout].
      */
     fun holdWorkout(sessionId: String? = null) {
         val ui = _uiStateFlow.value
         if (ui.authRequired || !canHoldWorkout(ui) || isWeightCurrentlyEngaged()) return
         if (sessionId != null && sessionId != ui.sessionState.activeSessionId) return
+        if (weightOffUnconfirmedNow()) {
+            _effectsFlow.tryEmit(KioskEffect.ShowMessage("Not paused: the weight isn't confirmed off yet"))
+            return
+        }
         scope.launch {
             // A set being logged now is saved, and the routine moved on, first; none is logged while the place is taken
             logSetMutex.withLock {
@@ -14711,7 +14718,7 @@ class SwonalRepository(
                 val id = cur.sessionState.activeSessionId
                 val lifter = cur.activeUser?.id
                 if (id == null || lifter == null || cur.currentStep == null || cur.routineSteps !== holdRun ||
-                    !canHoldWorkout(cur) || isWeightCurrentlyEngaged()
+                    !canHoldWorkout(cur) || isWeightCurrentlyEngaged() || weightOffUnconfirmedNow()
                 ) return@synchronized false
                 // Its set logged already, only not moved on from: the next one is up, never the same set again
                 val next = cur.currentStepIdx + if (loggedAwaitingAdvance?.isShownFor(cur, lifter) == true) 1 else 0
