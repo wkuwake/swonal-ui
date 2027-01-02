@@ -60,7 +60,15 @@ class ScreenPlanTest {
         assertEquals(listOf(TodayBox.TELEMETRY_SLOT, TodayBox.SET_DECK, null, null, null, null), plan.below.map { it.today })
         assertEquals(listOf(true, false, false, false, false, false), plan.below.map { it.timer })
         assertEquals(RestRule.AS_TODAY, plan.restRule)
-        assertEquals(setOf(LayoutWidget.DEMO, LayoutWidget.PROGRESS, LayoutWidget.PROGRAM, LayoutWidget.MUSIC, LayoutWidget.COACH), plan.omitted)
+        assertEquals(setOf(LayoutWidget.DEMO, LayoutWidget.ARM_GRAPHS, LayoutWidget.PROGRESS, LayoutWidget.PROGRAM, LayoutWidget.MUSIC, LayoutWidget.COACH), plan.omitted)
+    }
+
+    @Test
+    fun `the arm graphs get a row where a layout puts them, and fold like balance and speed`() {
+        val plan = plan(file(listOf(head), classicLower + "\"arm-graphs\"", mapOf("lower" to classicLower.map { if (it == telemetry) "\"rest\"" else it } + "\"arm-graphs\"")))
+        assertFalse(LayoutWidget.ARM_GRAPHS in plan.omitted)
+        assertEquals("arm-graphs", ids(plan.below).last())
+        assertEquals(listOf("heart-rate", "symmetry speed", "arm-graphs", "audio", "up-next"), ids(plan.foldOrder))
     }
 
     @Test
@@ -210,7 +218,6 @@ class ScreenPlanTest {
         fun built(upper: List<String> = listOf("\"exercise\""), below: List<String> = lower, rest: Map<String, List<String>> = emptyMap(), extra: String = "") =
             file(upper, below, rest, extra)
         assertTrue(arrange(built()) is ScreenArrangement.Result.Built)
-        assertNotYet("it has a panel", built(below = lower.map { if (it == "\"modes\"") """{ "panel": "Modes", "opens": ["modes"] }""" else it }))
         assertNotYet("something is beside the dial", built(below = lower - "\"navigate\"" + deck.replace(", \"finish\"", "") - deck, extra = """, "left": ["finish"]""")
             .let { built(below = listOf("\"weight-steps\"", """["reps", "log-set"]""", "\"modes\"", """["attachment", "navigate"]""", "\"rest\""), extra = """, "left": ["finish"]""") })
         assertNotYet(
@@ -429,12 +436,12 @@ class ScreenPlanTest {
         }.toMap()
 
         val telemetry = setOf(LayoutWidget.SYMMETRY, LayoutWidget.SPEED)
-        val elsewhere = setOf(LayoutWidget.REST, LayoutWidget.CABLE_BARS, LayoutWidget.LIFTER, LayoutWidget.STATUS, LayoutWidget.MENU)
+        val elsewhere = setOf(LayoutWidget.REST, LayoutWidget.CABLE_BARS, LayoutWidget.LIFTER, LayoutWidget.STATUS)
         assertEquals(LayoutWidget.values().toSet() - elsewhere, taken.keys)
         val owned = LayoutWidget.values().flatMap { it.views }.toSet()
         taken.forEach { (widget, ids) ->
-            // The speaker button is the audio widget's other version, in the top bar.
-            assertEquals(emptyList<String>(), widget.views.filter { it !in ids && it != "btnAudioControls" }, "${widget.id} leaves views behind")
+            // The speaker and heart rate buttons are other versions of their widgets, in the top bar.
+            assertEquals(emptyList<String>(), widget.views.filter { it !in ids && it !in setOf("btnAudioControls", "btnHeartRateTop") }, "${widget.id} leaves views behind")
             val others = ids intersect owned - widget.views.toSet() -
                 if (widget in telemetry) telemetry.flatMap { it.views }.toSet() else emptySet()
             assertEquals(emptySet<String>(), others, "${widget.id} takes another widget's views")

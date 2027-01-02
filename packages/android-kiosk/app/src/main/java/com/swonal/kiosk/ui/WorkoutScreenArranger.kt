@@ -15,7 +15,7 @@ import com.swonal.kiosk.layout.ScreenPart
 
 /**
  * What the activity has to know about the screen it was given. [plan] is null when the screen is today's, moved or
- * not; [cards] are the rows' cards, which it paints with the theme.
+ * not; [cards] are the rows' cards, which it paints with the theme; [panels] are opened by a [PanelHost].
  */
 class BuiltScreen(
     val plan: ScreenPlan? = null,
@@ -24,9 +24,13 @@ class BuiltScreen(
     val exerciseAnchor: View? = null,
     /** The space the arm diagram and the demo share, when the layout has one. */
     val armDemo: ArmDemoCell? = null,
+    val panels: List<WidgetPanel> = emptyList(),
     /** Building it failed part way, so the views may be half moved: inflate the screen again. */
     val broken: Boolean = false
 ) {
+    /** The widgets with a `when`; null for a layout without one. */
+    var gates: WhenGates? = null
+
     val restRule: RestRule get() = plan?.restRule ?: RestRule.AS_TODAY
     /** Whether the demo card shows, as on today's screen; not when the demo only takes over [armDemo]. */
     val showsDemo: Boolean get() = armDemo == null && (plan == null || LayoutWidget.DEMO !in plan.omitted)
@@ -55,10 +59,12 @@ object WorkoutScreenArranger {
                     is ScreenArrangement.Result.NotYet -> drawn.reason
                     is ScreenArrangement.Result.Parts -> {
                         binding.mainColumn.arrange(drawn.order.map { binding.view(it) })
+                        if (drawn.rules.isNotEmpty()) screen.gates = WhenGates(binding, drawn.rules, null)
                         null
                     }
                     is ScreenArrangement.Result.Built -> {
                         screen = WorkoutScreenBuilder(binding, drawn.plan).build()
+                        if (drawn.rules.isNotEmpty()) screen.gates = WhenGates(binding, drawn.rules, screen.armDemo)
                         null
                     }
                 }
