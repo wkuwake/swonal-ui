@@ -265,6 +265,9 @@ class PostWorkoutSummaryDialog : BaseSwonalDialog() {
         val box = v.vertical().apply { layoutParams = v.matchWidth(SummaryViews.SECTION_GAP_DP) }
         val title = v.text(if (name.isNullOrBlank()) "How hard was the last set?" else "$name, last set: how hard was it?", FOOTER_TEXT_SP, SwonalFonts.sansBold(requireContext()), v.p.textPrimary)
         box.addView(title)
+        fun enableAll(on: Boolean) {
+            for (i in 0 until row.childCount) row.getChildAt(i).isEnabled = on
+        }
         fun showRated() {
             val word = Effort.CHOICES.firstOrNull { it.first == lastSetRpe }?.second ?: return
             // Stays where it is: a window that shrinks moves the other buttons under the finger
@@ -273,10 +276,15 @@ class PostWorkoutSummaryDialog : BaseSwonalDialog() {
         }
         Effort.CHOICES.forEach { (rpe, word) ->
             row.addView(makePillButton("$rpe\n$word") {
-                repo.rateSet(last.id, rpe)
-                lastSetRpe = rpe
-                showRated()
-                onRated()
+                enableAll(false)
+                repo.rateSet(last.id, rpe) { saved ->
+                    if (!isAdded) return@rateSet
+                    if (saved) {
+                        lastSetRpe = rpe
+                        showRated()
+                        onRated()
+                    } else enableAll(true)
+                }
             }.apply {
                 textSize = 13f
                 maxLines = 2

@@ -15,10 +15,11 @@ class RepMotionTest {
     private var right = 10.0
     private var countId = 1L
     private var generation = 1L
+    private var carried = 0
 
     private fun frame(on: Boolean = true) {
         // Positions come in tenths, 30 times a second
-        tracker.onFrame(on, reps, generation, countId, ms, 0, 40.0, Math.round(left * 10) / 10.0, Math.round(right * 10) / 10.0)
+        tracker.onFrame(on, reps, generation, countId, ms, carried, 40.0, Math.round(left * 10) / 10.0, Math.round(right * 10) / 10.0)
         ms += 33
     }
 
@@ -158,6 +159,43 @@ class RepMotionTest {
     }
 
     @Test
+    fun `alternating reps keep the first one when the board counts from 0 straight to 2`() {
+        start()
+        // The resting hand drifts a little, as on a V1; the board's first count is 2, as it recorded
+        repeat(8) { i ->
+            val l = if (i % 2 == 0) 170.0 else 25.0
+            val r = if (i % 2 == 0) 25.0 else 180.0
+            move(0.9, l, r)
+            move(1.2, -l, -r)
+            if (i == 1) countId = 2
+            if (i >= 1) reps = i + 1
+            hold(0.2)
+        }
+        frame(on = false)
+        val r = tracker.take(1, 2, ms)!!.reps!!
+        assertEquals((1..8).toList(), r.map { it.rep })
+        r.forEachIndexed { i, row ->
+            assertEquals(if (i % 2 == 0) 170.0 else 25.0, row.leftRange, 1.0)
+            assertEquals(if (i % 2 == 0) 25.0 else 180.0, row.rightRange, 1.0)
+        }
+        assertTrue(r[0].at < 1.0, "${r[0]}")
+    }
+
+    @Test
+    fun `a first count of two keeps both reps with the third pull just begun`() {
+        start()
+        move(0.3, 5.0, 5.0) // taking up the slack is no rep
+        move(0.3, -5.0, -5.0)
+        listOf(40.0, 45.0).forEach { move(1.0, it, it); move(1.0, -it, -it) }
+        move(0.3, 6.0, 6.0)
+        countId = 2
+        reps = 2
+        frame()
+        move(0.7, 44.0, 44.0)
+        assertEquals(listOf(40.0, 45.0), tracker.take(1, 2, ms)!!.reps!!.map { it.leftRange })
+    }
+
+    @Test
     fun `a quick pull is one rep though the board reads the cables only every 0,12 s`() {
         frame(on = false)
         val at = { t: Double -> // up in 0.6 s, held 0.3 s, down in 0.9 s, 0.4 s at the bottom
@@ -181,6 +219,33 @@ class RepMotionTest {
             assertEquals(0.9, it.lower!!, 0.25)
             assertEquals(220.0, it.leftPeak, 45.0) // 90 cm in 0.6 s is 236 at its fastest
         }
+    }
+
+    @Test
+    fun `a set that goes on after a pause drops the reps another client logged meanwhile`() {
+        fun lift(size: Double) {
+            move(1.0, size, size)
+            move(1.0, -size, -size)
+            reps++
+            hold(0.3)
+        }
+        start()
+        repeat(2) { lift(60.0) }
+        frame(on = false)
+        ms += 10_000
+        carried = 2
+        countId = 2
+        hold(0.5)
+        repeat(2) { lift(40.0) }
+        frame(on = false)
+        assertEquals(listOf(60.0, 60.0, 40.0, 40.0), tracker.take(1, 2, ms)!!.reps!!.map { it.leftRange })
+        tracker.logged(1, ms)
+        val rest = tracker.take(1, 2, ms)!!
+        assertEquals(listOf(40.0, 40.0), rest.reps!!.map { it.leftRange })
+        assertEquals(0.5, rest.reps!![0].at, 0.3)
+        // The trace starts where the set does
+        val n = rest.trace!!.removeSurrounding("[", "]").split(",").map { it.toInt() }.drop(1).chunked(3)
+        assertEquals(500.0, n.runningFold(0) { sum, r -> sum + r[1] }.max().toDouble(), 3.0)
     }
 
     @Test

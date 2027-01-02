@@ -56,6 +56,10 @@ class CoachQuestionTest {
         assertEquals("theirs", asked("you", listOf(mine, theirs)))
         assertNull(asked("you", listOf(mine)))
         assertNull(asked("you", listOf(mine), idx = 0), "the check-in is the first lifter's")
+        fun before(owner: String?) = CoachQuestion.next("w", "me", emptyList(), steps, 0, "a", CheckIn(), emptySet(), owner)
+        assertTrue(before("me") is CoachQuestion.Before)
+        assertTrue(before(null) is CoachQuestion.Before)
+        assertNull(before("you"), "also before anyone's first set")
     }
 
     @Test

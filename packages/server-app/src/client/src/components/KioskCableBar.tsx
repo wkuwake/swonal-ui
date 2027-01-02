@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { TelemetryFrame } from '../types';
-import { cableSpeedInS, speedText } from '../utils/cableSpeed';
+import { cableSpeedInS, distanceText, speedText } from '../utils/cableSpeed';
 
 interface KioskCableBarProps {
   side: 'left' | 'right';
@@ -38,7 +38,7 @@ export const KioskCableBar: React.FC<KioskCableBarProps> = React.memo(
         velRef.current.textContent = speedText(cableSpeedInS(cable), activeUnit);
       }
       if (romRef.current) {
-        romRef.current.textContent = `ROM ${cable.position.toFixed(0)}`;
+        romRef.current.textContent = `ROM ${distanceText(cable.position, activeUnit)}`;
       }
     };
 
@@ -87,7 +87,7 @@ export const KioskCableBar: React.FC<KioskCableBarProps> = React.memo(
             {speedText(cableSpeedInS(initialCable), activeUnit)}
           </p>
           <p ref={romRef} className="text-sm font-semibold opacity-75 whitespace-nowrap">
-            ROM {initialCable.position.toFixed(0)}
+            ROM {distanceText(initialCable.position, activeUnit)}
           </p>
         </div>
       </div>

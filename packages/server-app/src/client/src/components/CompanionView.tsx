@@ -101,7 +101,7 @@ import {
   routineModifierPctShown,
   routineStepWeightLb,
 } from '../utils/units';
-import { CM_PER_INCH, formatSpeed } from '../utils/cableSpeed';
+import { CM_PER_INCH, distanceText, formatSpeed } from '../utils/cableSpeed';
 import {
   isBarExerciseId,
   isBarMove,
@@ -2259,7 +2259,7 @@ export const CompanionView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }
                 <div className="elevated-pill rounded-2xl p-3">
                   <div className="flex justify-between mb-1.5">
                     <span>LEFT CABLE</span>
-                    <span>{telemetry.left_cable.position.toFixed(0)}</span>
+                    <span>{distanceText(telemetry.left_cable.position, activeUnit)}</span>
                   </div>
                   <div className="h-2 rounded-full bg-black/25 overflow-hidden">
                     <div
@@ -2274,7 +2274,7 @@ export const CompanionView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }
                 <div className="elevated-pill rounded-2xl p-3">
                   <div className="flex justify-between mb-1.5">
                     <span>RIGHT CABLE</span>
-                    <span>{telemetry.right_cable.position.toFixed(0)}</span>
+                    <span>{distanceText(telemetry.right_cable.position, activeUnit)}</span>
                   </div>
                   <div className="h-2 rounded-full bg-black/25 overflow-hidden">
                     <div
@@ -2562,7 +2562,7 @@ export const CompanionView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }
                   <span className="opacity-40">/</span> R {Math.round(symmetryMetrics.rightLoadPct)}%
                 </p>
                 <p className="text-[10px] font-mono opacity-65">
-                  Δ {symmetryMetrics.positionDelta.toFixed(1)} ROM
+                  Δ {distanceText(symmetryMetrics.positionDelta, activeUnit, 1)}
                 </p>
               </div>
             </section>

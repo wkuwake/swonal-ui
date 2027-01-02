@@ -161,6 +161,9 @@ class SetTimingTracker {
             if (resumedOn != NONE) {
                 firstOn = resumedOn
                 firstRep = resumedRep
+                // The reps from before the pause were saved with the logged set
+                pulls.removeAll { it.pull.startMs < resumedOn }
+                trace.dropBefore(resumedOn)
                 pausedMs = 0L
                 resumedOn = NONE
             }
@@ -241,7 +244,7 @@ class SetTimingTracker {
     private fun fine(ms: Long): Double? = if (ms == NONE) null else Math.round(ms.coerceAtLeast(0L) / 10.0) / 100.0
     private fun tenth(v: Double) = Math.round(v * 10.0) / 10.0
 
-    /** [repCounted]: the new count starts with a rep, whose pull is over already. */
+    /** [repCounted]: the new count starts with a rep (or two at once), whose pull is over already. */
     private fun clear(counted: Int, repCounted: Boolean = false) {
         firstOn = NONE
         lastOff = NONE
@@ -252,7 +255,7 @@ class SetTimingTracker {
         repsThisEngagement = false
         lastCounted = counted
         pulls.clear()
-        motion.startOver(keepLast = repCounted)
+        motion.startOver(repCounted)
         // A count that starts over before its first rep is timed from the weight coming on, so is the trace
         if (weightWasOn && engagedAt != NONE) trace.dropBefore(engagedAt) else trace.clear()
     }

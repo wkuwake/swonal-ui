@@ -1432,13 +1432,15 @@ suspend fun SwonalDatabase.applyPulledSync(
                 timing_json = COALESCE(set_logs.timing_json, CASE WHEN set_logs.session_id = ?2 THEN excluded.timing_json END),
                 reps_json = COALESCE(set_logs.reps_json, CASE WHEN set_logs.session_id = ?2 THEN excluded.reps_json END),
                 -- Rated after it was logged: this kiosk may hold it without
-                rpe = COALESCE(set_logs.rpe, CASE WHEN set_logs.session_id = ?2 THEN excluded.rpe END)
+                rpe = COALESCE(CASE WHEN set_logs.rpe BETWEEN 1 AND 10 THEN set_logs.rpe END,
+                    CASE WHEN set_logs.session_id = ?2 THEN excluded.rpe END, set_logs.rpe)
             """.trimIndent()
         ).useStmt { s ->
             s.bindText(1, sl.id); s.bindText(2, sl.sessionId); s.bindText(3, sl.exerciseId)
             s.bindInt(4, sl.setNumber); s.bindText(5, sl.mode); s.bindInt(6, sl.modifierPct)
             s.bindDouble(7, sl.weightLb); s.bindInt(8, sl.repsCompleted); s.bindDouble(9, sl.volumeLb)
-            if (sl.rpe != null) s.bindDouble(10, sl.rpe) else s.bindNull(10)
+            val rpe = sl.rpe?.takeIf { it in 1.0..10.0 } // as the server takes it
+            if (rpe != null) s.bindDouble(10, rpe) else s.bindNull(10)
             s.bindText(11, sl.timestamp); s.bindLong(12, HistoryEditSync.storedRevision(sl.revisionMs, sl.updatedAtMs))
             bindNullableText(s, 13, lifter)
             bindNullableLong(s, 14, if (sl.revisionMs != null && !sl.deletedAtMs.isOmittedMark()) sl.deletedAtMs else null)

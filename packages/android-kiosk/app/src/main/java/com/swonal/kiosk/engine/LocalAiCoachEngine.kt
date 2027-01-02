@@ -299,7 +299,7 @@ class LocalAiCoachEngine(
                 }
             },
             repCount?.let { "Current set reps: $it." },
-            if (meanVelocity != null && meanVelocity > 0) "Velocity: ${String.format(Locale.US, "%.1f", meanVelocity)} cm/s." else null,
+            if (meanVelocity != null && meanVelocity > 0) "Velocity: ${Units.formatVelocity(meanVelocity / Units.CM_PER_INCH, unit)}." else null,
             if (velocityDropPct != null && velocityDropPct > 0) "Live velocity drop: ${String.format(Locale.US, "%.0f", velocityDropPct)}%." else null,
             if (prs.isNotEmpty()) {
                 "Top PRs: " + prs.joinToString("; ") { p ->

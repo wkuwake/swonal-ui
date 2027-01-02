@@ -28,17 +28,18 @@ sealed class CoachQuestion(val key: String) {
         /**
          * The question to show now, if any, for the lifter [lifterId]: only ever about their own set. [sets]: the workout's
          * sets, everyone's. [checkIn]: what was answered before this
-         * workout. [skipped]: the sets and workouts whose question was answered or waved off.
+         * workout. [ownerId]: whose workout it is, when known: the check-in is theirs. [skipped]: the sets and workouts whose question was answered or waved off.
          */
         fun next(
             sessionId: String?, lifterId: String, sets: List<SetLog>, steps: List<RoutineStep>, stepIdx: Int, exerciseId: String?,
-            checkIn: CheckIn, skipped: Set<String>
+            checkIn: CheckIn, skipped: Set<String>, ownerId: String? = null
         ): CoachQuestion? {
             if (sessionId == null) return null
             val logged = sets.filter { it.sessionId == sessionId }
             val own = logged.filter { it.userId.isBlank() || it.userId == lifterId }.maxByOrNull { it.timestamp }
             if (own != null) return if (own.id !in skipped && Effort.asksAbout(own, sessionId, steps, stepIdx, exerciseId)) Felt(own) else null
             if (logged.isNotEmpty() || steps.isEmpty() || stepIdx > 0 || sessionId in skipped) return null
+            if (!ownerId.isNullOrBlank() && ownerId != lifterId) return null
             return checkIn.next()?.let { Before(sessionId, it) }
         }
     }

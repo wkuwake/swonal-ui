@@ -2584,7 +2584,7 @@ class MainActivity : AppCompatActivity() {
             binding.tvSymRightPct.text = "R ${sym.rightLoadPct}%"
         }
 
-        val badgeStr = String.format(Locale.US, "%s • Δ %.1f", sym.status.name, sym.positionDelta)
+        val badgeStr = String.format(Locale.US, "%s • Δ %s", sym.status.name, Units.formatDistance(sym.positionDelta, unit))
         if (badgeStr != lastSymBadgeText) {
             lastSymBadgeText = badgeStr
             binding.tvSymmetryBadge.text = badgeStr

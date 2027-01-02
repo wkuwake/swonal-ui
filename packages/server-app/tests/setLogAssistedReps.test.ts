@@ -240,17 +240,17 @@ describe('SetLog lighter reps through the API, sync and exports', () => {
     expect(one).toMatchObject({
       rpe: 8,
       lift: {
-        repsMeasured: 3, firstRepSpeed: 15, lastRepSpeed: 6, speedLossPct: 63, averageRange: 13.8, shortestRange: 11.4, shortestRangeRep: 3,
+        repsMeasured: 3, firstRepSpeedInS: 6, lastRepSpeedInS: 2.3, speedLossPct: 63, averageRangeIn: 5.5, shortestRangeIn: 4.5, shortestRangeRep: 3,
         balance: { averageSplitPct: 8.3, worstSplitPct: 20, worstRep: 3, shorterSide: 'right' },
       },
     });
-    expect(two.lift).toMatchObject({ firstRepSpeed: 15, lastRepSpeed: 15, speedLossPct: 0, shortestRangeRep: 2 });
+    expect(two.lift).toMatchObject({ firstRepSpeedInS: 6, lastRepSpeedInS: 6, speedLossPct: 0, shortestRangeRep: 2 });
     expect(two.lift).not.toHaveProperty('balance');
     expect(three.lift).toBeUndefined();
     const lines = workout.repCsv!.split('\n');
     expect(lines).toHaveLength(7);
     expect(lines[0].split(',').slice(1)).toHaveLength(19);
-    expect(lines[3]).toMatch(/,1,,3,6,2,,,0\.1,5,12\.7,10\.2,6,5,11,10,,,,$/);
+    expect(lines[3]).toMatch(/,1,,3,6,2,,,0\.1,5,5,4,2\.5,2,4\.5,4,,,,$/);
     expect(JSON.stringify(await getWorkoutHistory({ userId, limit: 50, repData: 'none' }))).not.toContain('repCsv"');
     const pulled = (await (await fetch(`${baseUrl}/api/sync/pull?since=0`)).json()) as { sessions: Array<{ id: string; checkInJson: string }>; setLogs: Array<{ id: string; repsJson: string }> };
     expect(pulled.setLogs.find((l) => l.id === `${sid}-r1`)?.repsJson).toBe(tired);
@@ -281,9 +281,12 @@ describe('SetLog lighter reps through the API, sync and exports', () => {
     const history = await getWorkoutHistory({ userId, limit: 50, repData: 'all' });
     const workout = history.sessions.find((s) => s.id === sid)!;
     const [one, two] = workout.exercises[0].sets as Array<{ lift: Record<string, any> }>;
-    expect(one.lift).toMatchObject({ averageRange: 62.2, balance: { averageSplitPct: 0 } });
+    expect(one.lift).toMatchObject({ averageRangeIn: 24.5, balance: { averageSplitPct: 0 } });
     expect(one.lift.lag).toMatchObject({ worstGapRep: 2, worstDelayRep: 2, laterSide: 'right' });
-    expect(one.lift.lag.worstGapCm).toBeGreaterThan(20);
+    expect(one.lift.lag.worstGapIn).toBeGreaterThan(8);
+    const metric = (await getWorkoutHistory({ userId, limit: 50, repData: 'all', unit: 'KG' })).sessions.find((s) => s.id === sid)!;
+    expect((metric.exercises[0].sets as Array<{ lift: Record<string, any> }>)[0].lift).toMatchObject({ averageRangeCm: 62.2 });
+    expect(metric.repCsv!.split('\n')[0]).toContain('weight_kg,left_cm,right_cm,left_avg_cm_s');
     expect(one.lift.lag.worstDelaySec).toBeCloseTo(0.4, 1);
     expect(two.lift).not.toHaveProperty('lag');
     const cells = workout.repCsv!.split('\n').slice(1, 3).map((l) => l.split(',').slice(-4).map(Number));

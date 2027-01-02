@@ -10,7 +10,7 @@ export { setOfRows };
 import { clampAssistedReps } from '../setVolume';
 import { estimateOneRepMaxLb, formatWeight, WeightUnit } from '../utils/units';
 import { parseSetTiming } from '../setTiming';
-import { lagsOf, parseSetReps, REP_CSV_HEADER, repCsvLines, summarizeReps } from '../setReps';
+import { lagsOf, parseSetReps, repCsvHeader, repCsvLines, summarizeReps } from '../setReps';
 import { parseSetTrace } from '../setTrace';
 import { parseCheckIn } from '../checkIn';
 import { exercisesWithChangedSets, LIVE_SESSION, LIVE_SET } from './historyEdits';
@@ -104,7 +104,7 @@ export const WORKOUT_HISTORY_TOOL_DESCRIPTION =
   'target reps/weight from the routine), new personal records set in that workout (old vs new), the app\'s ' +
   'simple next-weight rule per exercise, extra reps on the last set (the lifter does extra reps when a weight ' +
   'is too easy), and a plain-English effortSummary. When measured or told, sets also carry lift (speed, range and ' +
-  'left/right balance over the set) and rpe (how hard it felt), and a workout checkIn (sleep, soreness, back) and ' +
+  'left/right balance over the set, in inches with LB and cm with KG, as each field name says) and rpe (how hard it felt), and a workout checkIn (sleep, soreness, back) and ' +
   'repCsv, a CSV with one line per rep: use it to tell a bad rep in mid-set from fatigue at the end. Only workouts with at least one logged set are listed. Weights are in `unit` (the lifter\'s by default). ' +
   PER_ARM_READ_NOTE;
 
@@ -116,13 +116,16 @@ const NOTES = {
     'checkIn is what the lifter tapped before a routine: sleep (bad, ok, good), soreness (none, some, very), back ' +
     '(loose, a bit tight, tight). Missing = not asked or skipped.',
   lift:
-    'lift on a set is measured from the cables, unsmoothed. Speeds are the average of a rep\'s way up in cm/s, ranges ' +
-    'cable travel in cm (of the arm that lifted, or both averaged); compare them within an exercise, not between ' +
-    'exercises. speedLossPct = the last rep against the fastest. balance, only when both arms lift together: how much ' +
+    'lift on a set is measured from the cables, unsmoothed. Speeds are the average of a rep\'s way up, ranges ' +
+    'cable travel (of the arm that lifted, or both averaged); compare them within an exercise, not between ' +
+    'exercises. The unit follows the weight unit and ends each name: In and InS (repCsv: _in, _in_s) are inches and ' +
+    'inches per second with LB, Cm and CmS (_cm, _cm_s) are cm and cm per second with KG. ' +
+    'speedLossPct = the last rep against the fastest. leftVsRight, on moves done one arm at a time: each arm over its ' +
+    'own reps, and how much less the shorter or slower one did; arm = the only arm used. balance, only when both arms lift together: how much ' +
     'less the shorter side moved, on average and at worst. lag, for the same lifts: how far one arm was ahead of the other ' +
-    'at the same moment (gap, cm) and how much later it set off, reached the top and came down (delays, seconds, good to ' +
+    'at the same moment (gap) and how much later it set off, reached the top and came down (delays, seconds, good to ' +
     'about 0.1; in repCsv + = the right arm later). Arms can travel equally far and still lag. No lag = not recorded, ' +
-    'as in sets from an older kiosk app. repCsv holds every rep measured: side 1 or 2 as in sides (empty = no side), start_s is from the start ' +
+    'as in sets from an older kiosk app. repCsv holds every rep measured: side 1 or 2 as in sides, else left or right = the arm that did the rep (empty = both), start_s is from the start ' +
     'of the set, lower_s the way down (before the lift in a move that starts at the top, else after it), empty = not ' +
     'seen. Speed or range falling rep by rep to the end = fatigue; a dip that recovers = that rep went wrong. A rep ' +
     'added by hand has no line.',
@@ -712,8 +715,8 @@ export async function getWorkoutHistory(params: {
       if (reps) {
         const together = barMoves.has(s.exerciseId) || (sidesOf.get(s.exerciseId) ?? 'together') === 'together';
         const lags = lagsOf(reps, together ? parseSetTrace(traces.get(s.id)) : null);
-        o.lift = summarizeReps(reps, together, lags);
-        if (withCsv) csv.push(...repCsvLines(s.exercise.name, s.setNumber, s.side === 1 || s.side === 2 ? s.side : null, reps, w, lags));
+        o.lift = summarizeReps(reps, together, unit, lags);
+        if (withCsv) csv.push(...repCsvLines(s.exercise.name, s.setNumber, s.side === 1 || s.side === 2 ? s.side : null, reps, together, unit, w, lags));
       }
       return { row: s, step, targetReps, targetWeightLb, bothSides, out: o };
     });
@@ -958,7 +961,7 @@ export async function getWorkoutHistory(params: {
       },
       ...(checkIn ? { checkIn } : {}),
       exercises,
-      ...(csv.length ? { repCsv: [REP_CSV_HEADER, ...csv].join('\n') } : {}),
+      ...(csv.length ? { repCsv: [repCsvHeader(unit), ...csv].join('\n') } : {}),
     };
   });
 

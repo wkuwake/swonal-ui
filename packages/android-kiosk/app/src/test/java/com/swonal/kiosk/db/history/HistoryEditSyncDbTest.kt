@@ -178,6 +178,13 @@ class HistoryEditSyncDbTest {
         assertEquals(false, f.db.rateSet(set, 6.0))
         f.pull(sets = listOf(again.setLogs.single().copy(rpe = 6.0)))
         assertEquals(8.0, f.db.double("SELECT rpe FROM set_logs WHERE id = ?", set))
+        // One outside 1 to 10 never fills in a missing rating, and gives way to a real one
+        f.db.exec("UPDATE set_logs SET rpe = NULL")
+        f.pull(sets = listOf(again.setLogs.single().copy(rpe = 70.0)))
+        assertEquals(1L, f.db.long("SELECT COUNT(*) FROM set_logs WHERE id = ? AND rpe IS NULL", set))
+        f.db.exec("UPDATE set_logs SET rpe = 0")
+        f.pull(sets = listOf(again.setLogs.single().copy(rpe = 7.0)))
+        assertEquals(7.0, f.db.double("SELECT rpe FROM set_logs WHERE id = ?", set))
     }
 
     @Test

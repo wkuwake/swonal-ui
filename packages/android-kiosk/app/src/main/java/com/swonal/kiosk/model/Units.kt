@@ -302,6 +302,15 @@ object Units {
         return String.format(Locale.US, "%.1f", converted)
     }
 
+    /** A cable distance as the motor board gives it (tenths of an inch): inches with pounds, cm with kilograms. */
+    fun convertDistance(tenthsOfInch: Double, unit: String): Double =
+        if (isKg(unit)) tenthsOfInch / 10.0 * CM_PER_INCH else tenthsOfInch / 10.0
+
+    fun distanceUnitLabel(unit: String): String = if (isKg(unit)) "cm" else "in"
+
+    fun formatDistance(tenthsOfInch: Double, unit: String): String =
+        String.format(Locale.US, "%.1f %s", convertDistance(tenthsOfInch, unit), distanceUnitLabel(unit))
+
     fun cableTravelPercent(position: Double, zero: Double = 0.0, span: Double = MAX_CABLE_POSITION): Float {
         return (((position - zero) / span) * 100.0).coerceIn(0.0, 100.0).toFloat()
     }

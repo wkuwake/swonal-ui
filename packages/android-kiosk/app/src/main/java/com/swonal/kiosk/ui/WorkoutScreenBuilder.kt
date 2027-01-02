@@ -361,7 +361,7 @@ internal class WorkoutScreenBuilder(private val binding: ActivityKioskBinding, p
                 take(binding.telemetryStrip)
             }
             LayoutWidget.QUESTION -> {
-                binding.coachQuestion.placed = true
+                binding.coachQuestion.placed = widget !in plan.omitted
                 take(binding.coachQuestion)
             }
             LayoutWidget.ARM_GRAPHS -> {

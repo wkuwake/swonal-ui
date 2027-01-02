@@ -34,6 +34,12 @@ export function formatSpeed(inS: number, unit: WeightUnit): { value: string; uni
     : { value: inS.toFixed(1), unitLabel: 'in/s' };
 }
 
+/** A cable distance as the motor board gives it (tenths of an inch), as text: inches with pounds, cm with kilograms. */
+export function distanceText(tenthsOfInch: number, unit: WeightUnit, places = 0): string {
+  const inches = tenthsOfInch / 10;
+  return unit === 'KG' ? `${(inches * CM_PER_INCH).toFixed(places)} cm` : `${inches.toFixed(places)} in`;
+}
+
 /** The same as one text. */
 export function speedText(inS: number, unit: WeightUnit): string {
   const { value, unitLabel } = formatSpeed(inS, unit);

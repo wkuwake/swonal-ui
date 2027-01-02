@@ -14261,26 +14261,30 @@ class SwonalRepository(
         }
     }
 
-    /** How hard a logged set felt, 6 to 10. Told after the set: never holds up the rest or the next one. */
-    fun rateSet(setId: String, rpe: Int) = saveCoachAnswer {
+    /** How hard a logged set felt, 6 to 10. Told after the set: never holds up the rest or the next one. [onDone]: see [saveCoachAnswer]. */
+    fun rateSet(setId: String, rpe: Int, onDone: (saved: Boolean) -> Unit = {}) = saveCoachAnswer(onDone) {
         if (localDb.rateSet(setId, rpe.toDouble())) _setsLoggedFlow.update { it + 1 }
     }
 
     /** What the lifter said so far of how they feel, for the workout [sessionId]. */
-    fun saveCheckIn(sessionId: String, checkIn: com.swonal.kiosk.model.CheckIn) = saveCoachAnswer { localDb.saveCheckIn(sessionId, checkIn) }
+    fun saveCheckIn(sessionId: String, checkIn: com.swonal.kiosk.model.CheckIn, onDone: (saved: Boolean) -> Unit = {}) =
+        saveCoachAnswer(onDone) { localDb.saveCheckIn(sessionId, checkIn) }
 
-    private fun saveCoachAnswer(save: suspend () -> Unit) {
-        if (_uiStateFlow.value.let { it.authRequired || it.authChecking }) return
+    /** [onDone] runs on the main thread, always later, with whether the answer is kept: if not, it can be given again. */
+    private fun saveCoachAnswer(onDone: (saved: Boolean) -> Unit, save: suspend () -> Unit) {
+        val locked = _uiStateFlow.value.let { it.authRequired || it.authChecking }
         scope.launch {
-            try {
-                save()
+            val saved = try {
+                if (!locked) save()
+                !locked
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 _effectsFlow.tryEmit(KioskEffect.ShowMessage("Couldn't save that answer"))
-                return@launch
+                false
             }
-            notifyDirtySync()
+            if (saved) notifyDirtySync()
+            withContext(Dispatchers.Main) { onDone(saved) }
         }
     }
 

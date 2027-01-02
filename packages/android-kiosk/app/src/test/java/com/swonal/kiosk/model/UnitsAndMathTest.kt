@@ -56,6 +56,9 @@ class UnitsAndMathTest {
         assertEquals(25.4, Units.convertVelocity(10.0, "KG"), 0.001)
         assertEquals("10.0 in/s", Units.formatVelocity(10.0, "LB"))
         assertEquals("25.4 cm/s", Units.formatVelocity(10.0, "KG"))
+        // Distances come in tenths of an inch
+        assertEquals("12.3 in", Units.formatDistance(123.0, "LB"))
+        assertEquals("31.2 cm", Units.formatDistance(123.0, "KG"))
         assertEquals(0f, Units.cableTravelPercent(-10.0), 0.001f)
         assertEquals(50f, Units.cableTravelPercent(100.0), 0.001f)
         assertEquals(100f, Units.cableTravelPercent(250.0), 0.001f)

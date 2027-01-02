@@ -6,7 +6,7 @@ import kotlin.math.max
 
 /**
  * One counted rep as the cables moved: times in seconds, ranges and speeds in the board's own unit, a tenth of an inch
- * (measured on a Tonal V1: 66 inches read 649). The server turns them into cm. Taken from the cable positions
+ * (measured on a Tonal V1: 66 inches read 649). The server turns them into inches or cm. Taken from the cable positions
  * themselves (the motor link's own speed reading is smoothed for the screen). Null = not seen. Saved with the set as
  * `reps_json`, a list of [toRow]s; the server reads the same order (`setReps.ts`).
  */
@@ -114,13 +114,16 @@ internal class RepMotion {
     }
 
     /**
-     * Another set starts with the weight still on: what moved before isn't its. The pull under way stays, and with
-     * [keepLast] the last one, which its first rep was counted for.
+     * Another set starts with the weight still on: what moved before isn't its, only the pull under way stays. With
+     * [repCounted] its count has just begun, and all pulls not counted yet stay for [counted] to pick from: the board
+     * often goes from 0 straight to 2, so its first rep isn't always the last pull.
      */
-    fun startOver(keepLast: Boolean) {
-        val kept = if (keepLast) open.lastOrNull() else pull?.takeIf { direction > 0 && it in open }
-        open.clear()
-        kept?.let { open.add(it) }
+    fun startOver(repCounted: Boolean) {
+        if (!repCounted) {
+            val kept = pull?.takeIf { direction > 0 && it in open }
+            open.clear()
+            kept?.let { open.add(it) }
+        }
         counted = null
     }
 

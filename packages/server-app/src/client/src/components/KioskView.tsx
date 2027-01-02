@@ -121,7 +121,7 @@ import {
   quickWeightFits,
   quickWeights,
 } from '../utils/units';
-import { CM_PER_INCH, formatSpeed } from '../utils/cableSpeed';
+import { CM_PER_INCH, distanceText, formatSpeed } from '../utils/cableSpeed';
 import {
   isBarExerciseId,
   isBarMove,
@@ -2120,7 +2120,7 @@ export const KioskView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }) =>
                         : undefined
                     }
                   >
-                    {symmetryMetrics.status.toUpperCase()} • Δ {symmetryMetrics.positionDelta.toFixed(1)}
+                    {symmetryMetrics.status.toUpperCase()} • Δ {distanceText(symmetryMetrics.positionDelta, activeUnit, 1)}
                   </span>
                 </div>
                 <div className="relative h-5 flex items-center">

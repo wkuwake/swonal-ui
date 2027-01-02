@@ -19,18 +19,22 @@ import kotlinx.coroutines.withContext
 /** Asks [CoachQuestion]s in [view]: only with the weight off, and never while a set waits to be logged. Main thread only. */
 internal class CoachQuestions(private val repo: SwonalRepository, private val view: CoachQuestionView) {
     private var sets: List<SetLog> = emptyList()
+    /** The workout [sets] are of, and whose it is. */
+    private var owner: Pair<String, String>? = null
 
     fun observe(scope: CoroutineScope) {
         scope.launch {
             // Also when another workout is shown: one picked up again has its sets already
             combine(repo.setsLoggedFlow, repo.uiStateFlow.map { it.sessionState.activeSessionId }.distinctUntilChanged()) { _, id -> id }.collectLatest { session ->
-                sets = try {
-                    session?.let { id -> withContext(Dispatchers.IO) { repo.localDb.getSessionWithLogs(id) } }?.setLogs.orEmpty()
+                val workout = try {
+                    session?.let { id -> withContext(Dispatchers.IO) { repo.localDb.getSessionWithLogs(id) } }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    emptyList()
+                    null
                 }
+                sets = workout?.setLogs.orEmpty()
+                owner = workout?.let { it.id to it.userId }
                 render()
             }
         }
@@ -55,7 +59,7 @@ internal class CoachQuestions(private val repo: SwonalRepository, private val vi
                 val name = repo.uiStateFlow.value.exercises.firstOrNull { it.id == q.set.exerciseId }?.name
                 view.show(
                     q.key, if (name == null) "How hard was it?" else "How hard was it? $name",
-                    Effort.CHOICES.map { (rpe, word) -> "$rpe\n$word" to { ifStillAsked(q) { repo.rateSet(q.set.id, rpe); done(q.set.id) } } },
+                    Effort.CHOICES.map { (rpe, word) -> "$rpe\n$word" to { ifStillAsked(q) { rate(q.set.id, rpe) } } },
                     onSkip = { done(q.set.id) }
                 )
             }
@@ -64,9 +68,16 @@ internal class CoachQuestions(private val repo: SwonalRepository, private val vi
                 q.ask.answers.map { (value, word) ->
                     word to {
                         ifStillAsked(q) {
-                            val now = (checkIns[q.sessionId] ?: CheckIn()).with(q.ask, value)
+                            val before = checkIns[q.sessionId] ?: CheckIn()
+                            val now = before.with(q.ask, value)
                             checkIns[q.sessionId] = now
-                            repo.saveCheckIn(q.sessionId, now)
+                            repo.saveCheckIn(q.sessionId, now) { saved ->
+                                // Asked again; an answer given since has saved this one with it
+                                if (!saved && checkIns[q.sessionId] == now) {
+                                    checkIns[q.sessionId] = before
+                                    render()
+                                }
+                            }
                             render()
                         }
                     }
@@ -84,8 +95,19 @@ internal class CoachQuestions(private val repo: SwonalRepository, private val vi
         if (ui.authRequired || ui.authChecking || repo.isWeightCurrentlyEngaged() || repo.setRepCountFlow.value > 0) return null
         val session = ui.sessionState.activeSessionId
         return CoachQuestion.next(
-            session, ui.sessionState.activeUserId, sets, ui.routineSteps, ui.currentStepIdx, ui.activeExercise?.id, checkIns[session] ?: CheckIn(), skipped
+            session, ui.sessionState.activeUserId, sets, ui.routineSteps, ui.currentStepIdx, ui.activeExercise?.id, checkIns[session] ?: CheckIn(), skipped,
+            owner?.takeIf { it.first == session }?.second
         )
+    }
+
+    private fun rate(setId: String, rpe: Int) {
+        done(setId)
+        repo.rateSet(setId, rpe) { saved ->
+            if (!saved) {
+                skipped -= setId
+                render()
+            }
+        }
     }
 
     private fun done(id: String) {

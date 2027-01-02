@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { distanceText } from '../utils/cableSpeed';
 import {
   Activity,
   ArrowLeft,
@@ -502,13 +503,13 @@ export const AdminView: React.FC<AdminViewProps> = ({ swonal }) => {
             <div>
               <p className="opacity-60 uppercase">Left Cable</p>
               <p className="font-bold">
-                Pos {telemetry.left_cable.position.toFixed(1)} • {telemetry.left_cable.load_lb.toFixed(1)} lb
+                Pos {distanceText(telemetry.left_cable.position, 'LB', 1)} • {telemetry.left_cable.load_lb.toFixed(1)} lb
               </p>
             </div>
             <div>
               <p className="opacity-60 uppercase">Right Cable</p>
               <p className="font-bold">
-                Pos {telemetry.right_cable.position.toFixed(1)} • {telemetry.right_cable.load_lb.toFixed(1)} lb
+                Pos {distanceText(telemetry.right_cable.position, 'LB', 1)} • {telemetry.right_cable.load_lb.toFixed(1)} lb
               </p>
             </div>
             <div>

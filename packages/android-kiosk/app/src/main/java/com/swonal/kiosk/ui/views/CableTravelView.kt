@@ -53,7 +53,7 @@ class CableTravelView @JvmOverloads constructor(
     private var shownZero = 0.0
     private var shownSpan = Units.MAX_CABLE_POSITION
     private var cachedVelStr: String = "0.0 in/s"
-    private var cachedRomStr: String = "ROM 0"
+    private var cachedRomStr: String = "ROM 0 in"
     private var lastVelHundredth: Int = Int.MIN_VALUE
     private var lastRomInt: Int = Int.MIN_VALUE
     private var lastUnit: String = ""
@@ -113,16 +113,16 @@ class CableTravelView @JvmOverloads constructor(
         if (zero == targetZero && span == targetSpan) return
         targetZero = zero
         targetSpan = span
-        updateRom()
+        updateRom(lastUnit)
         invalidate()
     }
 
     /** ROM counts from the bar's bottom, so an empty bar reads 0. */
-    private fun updateRom() {
-        val romInt = (position - targetZero).roundToInt().coerceAtLeast(0)
-        if (romInt != lastRomInt) {
+    private fun updateRom(unit: String) {
+        val romInt = Units.convertDistance(position - targetZero, unit).roundToInt().coerceAtLeast(0)
+        if (unit != lastUnit || romInt != lastRomInt) {
             lastRomInt = romInt
-            cachedRomStr = "ROM $romInt"
+            cachedRomStr = "ROM $romInt ${Units.distanceUnitLabel(unit)}"
         }
     }
 
@@ -137,7 +137,7 @@ class CableTravelView @JvmOverloads constructor(
             lastVelHundredth = velHundredth
             cachedVelStr = Units.formatVelocity(speed, unit)
         }
-        updateRom()
+        updateRom(unit)
         lastUnit = unit
 
         invalidate()
