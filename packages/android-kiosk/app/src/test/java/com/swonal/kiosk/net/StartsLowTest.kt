@@ -289,7 +289,8 @@ class StartsLowTest {
         online()
         repo.setDialOnScreen(true)
         sendHeldPress()
-        awaitMessage(STEP_LOAD_SENDING_MESSAGE)
+        // Which of the two depends on whether the starting weight is on the motor yet
+        withTimeout(15_000) { while (messages().none { it == STEP_LOAD_SENDING_MESSAGE || it == KIOSK_WEIGHT_PENDING_MESSAGE }) delay(20) }
         repo.setDialOnScreen(false)
         val said = messages().size
         delay(1_100)
