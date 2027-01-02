@@ -329,6 +329,16 @@ class RepAdjustRepositoryTest {
     }
 
     @Test
+    fun `a set logged without the weight or a rest after it ends the count up`() = withRepo {
+        restAfterASet(1)
+        withTimeout(5000) { while (repo.uiStateFlow.value.restOverSeconds == null) delay(20) }
+        repo.localEngine.setRestTimerEnabled(repo.uiStateFlow.value.activeUser!!.id, false)
+        repo.logCompletedSet(6)
+        withTimeout(5000) { while (repo.uiStateFlow.value.restOverSeconds != null) delay(20) }
+        assertEquals(0, repo.uiStateFlow.value.restSecondsRemaining)
+    }
+
+    @Test
     fun `a rest skipped in its last second doesn't count up`() = withRepo {
         restAfterASet(1)
         repo.skipRestTimer()

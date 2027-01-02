@@ -2162,6 +2162,8 @@ class SwonalRepository(
     private val restOver = com.swonal.kiosk.model.RestOver()
     /** The workout [restOver] counts in. */
     private var restOverSessionId: String? = null
+    /** The sets logged ([committedSetSeq]) when it began: one more ends it, also a set without the weight or a rest after it. */
+    private var restOverSets = 0L
     /** The end of the rest last seen running (not paused), for the timer loop. */
     private var runningRest: RunningRest? = null
 
@@ -4860,17 +4862,19 @@ class SwonalRepository(
     private fun noteRestRanOut(rest: RunningRest) {
         restOver.ranOut(System.currentTimeMillis() - rest.endsAt, monotonicNowMs())
         restOverSessionId = rest.sessionId
+        restOverSets = committedSetSeq.get()
     }
 
     /** A rest counting down, and the workout it belongs to. */
     private class RunningRest(val endsAt: Long, val sessionId: String?)
 
-    /** Over with once the next lift, timed set or rest begins, or the workout ends or gives way to another. */
+    /** Over with once the next lift, timed set or rest begins, a set is logged, or the workout ends or gives way to another. */
     @Synchronized
     private fun tickRestOver() {
         val ui = _uiStateFlow.value
         if (ui.restSecondsRemaining > 0 || ui.intervalSeconds != null || ui.sessionState.activeSessionId == null ||
-            ui.sessionState.activeSessionId != restOverSessionId || isWeightCurrentlyEngaged()
+            ui.sessionState.activeSessionId != restOverSessionId || isWeightCurrentlyEngaged() ||
+            committedSetSeq.get() != restOverSets
         ) restOver.end()
         val over = restOver.seconds(monotonicNowMs())
         if (over != ui.restOverSeconds) _uiStateFlow.update { it.copy(restOverSeconds = over) }
