@@ -106,6 +106,7 @@ import {
 } from '../types';
 import { soundEngine } from '../utils/soundEngine';
 import { programSideTag, sidesOf, sidesTag, upNextLabel } from '../utils/sidesLabel';
+import { safetyCutoutText } from '../utils/safetyCutoutText';
 import { armsMatchExercise, formatArmTarget } from '../utils/armPositions';
 import { resolveAccessory } from '../utils/accessories';
 import { routineSetLine, switchSidesHint, upNextSideSuffix } from '../utils/perSide';
@@ -1552,13 +1553,13 @@ export const KioskView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }) =>
               {tilt ? <Info size={28} className="shrink-0" style={{ color: 'var(--accent-ink)' }} /> : <AlertTriangle size={28} className="text-red-400 shrink-0" />}
               <div>
                 <p className="text-lg font-black tracking-wide">
-                  {tilt ? 'Bar tilted' : `${motorFault ? 'MOTOR FAULT' : 'SAFETY CUTOUT TRIGGERED'}: ${safetyEvent.reason}`}
+                  {tilt ? 'Bar tilted' : motorFault ? `MOTOR FAULT: ${safetyEvent.reason}` : safetyCutoutText(safetyEvent).title}
                 </p>
                 <p className="text-sm opacity-90">
                   {motorFault
                     ? 'The motor is locked in a safety fault, so the weight may still be on. Keep clear of the cables and recover the motor on the kiosk.'
                     : !tilt
-                    ? 'Resistance safely disabled. Check the cables before re-engaging weight.'
+                    ? safetyCutoutText(safetyEvent).body
                     : telemetry.weight_enabled
                       ? "The bar wasn't level, so the weight is turning off."
                       : "The bar wasn't level, so the weight turned off. Level it and turn the weight back on."}

@@ -197,6 +197,18 @@ LOOP_STALL_EXIT_CODE = 70
 # the supervisor, by hand), nothing would start it again and do the startup disengage.
 LOOP_STALL_SUPERVISED_ENV = "SWONAL_SUPERVISED"
 LOOP_STALL_SUPERVISOR_PID_ENV = "SWONAL_SUPERVISOR_PID"
+# After an enable command, how long the board's own enable latch (device_enabled in its 0x1024
+# telemetry) may stay off before the daemon stops believing the weight is on. Seen once on a
+# Tonal V1 after a daemon restart: the board took the profile and the enable, /health said
+# ACTIVE_WEIGHT_ON, and there was no resistance.
+ENGAGE_CONFIRM_GRACE_SEC = 2.0
+# Once the board's latch has confirmed an engage, how long it must read off again, in at least
+# LATCH_DROP_SAMPLES new telemetry samples, before the daemon takes it that the board turned the
+# weight off by itself (MotorBridge._check_dropped_latch()). A handle button press turns the
+# latch off before the daemon has handled that press, so this has to outlast the press.
+LATCH_DROP_DEBOUNCE_SEC = 0.5
+LATCH_DROP_SAMPLES = 3
+LATCH_OFF_KEEP_SEC = 5.0  # by age, not by number: any number could be too few at some frame rate
 
 
 def quantize_arm_rotation_notch(raw_value: int, prev_notch: int = 1) -> int:
@@ -483,6 +495,54 @@ async def _finish_even_if_cancelled(awaitable: Any) -> Any:
     if cancelled:
         raise asyncio.CancelledError()
     return result
+
+
+_REP_CFG_ENV_ON = frozenset({"1", "true", "yes", "on"})
+_REP_CFG_ENV_OFF = frozenset({"0", "false", "no", "off"})
+
+
+def _rep_detection_config_enabled(config: dict) -> bool:
+    """Whether the opt-in rep-detection presets are on. Off wins:
+
+    - Off if ``daemon.rep_detection_config`` is the YAML boolean false, or env
+      ``REP_DETECTION_CONFIG`` is 0/false/no/off, whatever the other says.
+    - Otherwise on if the config key is the YAML boolean true, or the env var is 1/true/yes/on.
+    - Otherwise off (missing key, any other value, unset or unrecognised env value).
+
+    Only a real boolean counts in the file. PyYAML (YAML 1.1) reads unquoted true/false, yes/no
+    and on/off (any case) as booleans, so ``rep_detection_config: yes`` turns it on; a quoted
+    ``"true"``, a number (1) or anything else does not.
+    """
+    daemon_cfg = config.get("daemon") or {}
+    raw = daemon_cfg.get("rep_detection_config") if isinstance(daemon_cfg, dict) else None
+    env = os.getenv("REP_DETECTION_CONFIG", "").strip().lower()
+    if raw is False or env in _REP_CFG_ENV_OFF:
+        return False
+    return raw is True or env in _REP_CFG_ENV_ON
+
+
+# How often a preset that couldn't go out yet is tried again, and the answers that end the trying:
+# every other one passes (the weight on, the command lock taken, a fault, Stock mode, no link).
+_REP_CFG_RETRY_SEC = 0.5
+_REP_CFG_FINAL_REASONS = frozenset(
+    {"DISABLED", "MOCK", "READ_ONLY", "UNSUPPORTED", "UNCHANGED", "NOT_NEEDED", "SEND_FAILED"}
+)
+
+
+# App-supplied exercise text is only logged and shown in /health: keep it short and on one line.
+_EXERCISE_TEXT_MAX = 80
+
+
+def _clean_exercise_text(value: Optional[str]) -> Optional[str]:
+    """None stays None; otherwise control characters (newlines, tabs, ESC ...) become spaces,
+    runs of spaces collapse, and the result is cut to _EXERCISE_TEXT_MAX characters."""
+    if value is None:
+        return None
+    text = "".join(" " if (ord(ch) < 32 or 127 <= ord(ch) < 160) else ch for ch in str(value))
+    text = " ".join(text.split())
+    if len(text) > _EXERCISE_TEXT_MAX:
+        text = text[: _EXERCISE_TEXT_MAX - 1] + "\u2026"
+    return text or None
 
 
 class MotorLoadRefused(ValueError):
@@ -892,7 +952,8 @@ RX_QUIET_PENDING_BYTES = 512
 
 
 class _RxMark:
-    """A point in a controller's receive stream: a disengage write returned here. See _RxOrder."""
+    """A point in a controller's receive stream: a disengage (or enable) write returned here.
+    See _RxOrder."""
 
     __slots__ = ("rx", "issued", "threshold", "__weakref__")
 
@@ -959,6 +1020,9 @@ class _RxOrder:
         self._last_issue_quiet = True  # nothing read yet: the tty was just opened
         self._latest: tuple = (None, None)  # (newest motor sample, its position)
         self._positions: Dict[int, tuple] = {}  # id(sample) -> (sample, position), recent ones
+        # When each sample of the current run reading the latch off arrived (monotonic), for
+        # LATCH_OFF_KEEP_SEC; emptied by a sample that reads it on or unknown.
+        self._latch_off_times: collections.deque = collections.deque()
 
     def mark(self) -> _RxMark:
         with self._lock:
@@ -1006,11 +1070,26 @@ class _RxOrder:
             if sample is None:
                 return
             self._latest = (sample, position)
+            if getattr(sample, "device_enabled", None) is False:
+                now = time.monotonic()
+                self._latch_off_times.append(now)
+                while self._latch_off_times[0] < now - LATCH_OFF_KEEP_SEC:
+                    self._latch_off_times.popleft()
+            else:
+                self._latch_off_times.clear()
             self._positions[id(sample)] = (sample, position)
             if len(self._positions) > 256:
                 # Keep the newest: dicts keep insertion order.
                 for key in list(self._positions)[:128]:
                     del self._positions[key]
+
+    def latch_off_run(self, after: float) -> Tuple[int, float]:
+        """How many samples in a row have read the latch off since `after`, up to the newest, and
+        the seconds from the first of them to the last, by when each arrived. Every sample counts,
+        also one replaced before the telemetry loop looked."""
+        with self._lock:
+            times = [at for at in self._latch_off_times if at > after]
+        return len(times), (times[-1] - times[0] if times else 0.0)
 
     def position_of(self, sample: Any) -> Optional[tuple]:
         """Where `sample` was decoded in the stream, if this record saw it decoded, or, for the
@@ -2125,6 +2204,18 @@ class MotorBridge:
             task = loop.create_task(self._restore_maintenance_lock())
             self._lock_persist_tasks.add(task)
             task.add_done_callback(self._lock_persist_tasks.discard)
+        # Opt-in, OFF by default: send the board stock's rep-detection presets (message 0x0014)
+        # when an app declares the exercise (set_exercise), weight off only. See set_exercise.
+        self.rep_detection_config_enabled = _rep_detection_config_enabled(config)
+        self.current_exercise: Optional[dict] = None
+        # What was last sent, and on which controller (a reconnect makes a new one, and the
+        # board may have reset): (controller, payload bytes, profile).
+        self._rep_cfg_sent: Optional[tuple] = None
+        # Whether the board may hold a preset (one of ours or the Stock app's) rather than its own
+        # start-up settings, and the controller that was decided for: see _rep_preset_may_be_set().
+        self._rep_preset_set = False
+        self._rep_preset_ctrl: Any = None
+        self._rep_resend_task: Optional[asyncio.Future] = None
         self.cable_zero_offsets = {"left": 0.0, "right": 0.0}
         self.last_calibrated_at: Optional[float] = None
 
@@ -2222,6 +2313,23 @@ class MotorBridge:
         self._last_enable_cmd_ts: float = 0.0
         self._uncommanded_latch_since: Optional[float] = None
         self._last_uncommanded_alert_ts: float = 0.0
+        # Engage confirmation, the other direction: set when an enable command reaches the board
+        # (monotonic time), cleared once a telemetry sample sent after the enable shows its latch
+        # on, or the weight is turned off. _engage_mark is the point in the receive stream where
+        # the enable write returned: only a sample after it counts (see _RxOrder).
+        self._engage_pending_since: Optional[float] = None
+        self._engage_mark: Optional[_RxMark] = None
+        # When to log the one INFO line with the board's latch and applied weight after an enable.
+        self._engage_report_due: Optional[float] = None
+        # The controller whose latch confirmed the current engage (None: not confirmed), and the
+        # run of off samples seen on it since (_check_dropped_latch()).
+        self._latched_ctrl: Any = None
+        self._latch_off_after = 0.0  # only samples that arrived later count (monotonic)
+        # When the check's last disengage ended: the weight counts as on until a sample sent after it
+        # shows it off (_check_silent_engage_stop).
+        self._engage_silent_stop_at: Optional[float] = None
+        # Since when every look at that disengage found _cmd_lock held.
+        self._engage_stop_held_since: Optional[float] = None
         self._connected_ble_accessories: dict[int, dict[str, Any]] = {}
         self._recent_aux_frames: list[dict[str, Any]] = []
         # The board's profile echo (0x1023) against the latest profile write: report only.
@@ -2723,6 +2831,10 @@ class MotorBridge:
                     )
                 if not self._link_lost:
                     await self._bring_up_link_unlocked(disable_first, startup=startup)
+                    # Weight confirmed (or known) off: the opt-in rep-detection preset once more,
+                    # in its own task once the lock is released (a no-op unless it is on and an
+                    # exercise was declared; unchanged bytes on the same link are not resent).
+                    self._schedule_rep_detection_resend("after bring-up")
                     return
             # The telemetry loop declared link loss while we waited for _cmd_lock: reconnect.
 
@@ -3792,9 +3904,9 @@ class MotorBridge:
         The board keeps the last profile it was sent (by a daemon that crashed or was restarted,
         or by the Stock app) and a handle button it handles in firmware engages with it until the
         uncommanded-engage guard disengages it (UNCOMMANDED_LATCH_GRACE_SEC at the earliest). The
-        daemon's own enable writes its target first only when swolectl has no profile on record
-        (configured_profile None), which doesn't cover such a press. So every bring-up writes the
-        minimum, the weight the daemon reports at startup, once the weight is off.
+        daemon's own enable writes its target right before it turns the weight on, which doesn't
+        cover such a press. So every bring-up writes the minimum, the weight the daemon reports
+        at startup, once the weight is off.
 
         Caller holds _cmd_lock; the board confirmed the weight off, or its latch read off and no
         disengage was needed. The profile is not written while the latest latch sample reads on,
@@ -4081,13 +4193,22 @@ class MotorBridge:
         self.last_interaction = now
 
     async def _set_target_weight_unlocked(
-        self, weight_lb: float, profile: str = "standard", modifier_pct: int = 0
+        self, weight_lb: float, profile: str = "standard", modifier_pct: int = 0, resend: bool = False
     ) -> None:
+        """``resend``: the load already accepted, written again before an enable. Its weight was rounded
+        to 0.1 lb since, so only the peak the motor gets is checked, not the unrounded total."""
         if self._link_lost and not self.mock_mode:
             # ValueError so the WebSocket/REST handlers report it instead of dropping the client.
             raise ValueError("Cannot change resistance: motor board link lost (reconnecting)")
         if profile not in VALID_PROFILES:
             raise ValueError(f"Unsupported resistance profile: {profile}")
+        if self.rep_detection_config_enabled and profile != "standard":
+            # The presets also say where a rep's phases are, which the other modes may use to time
+            # their extra load. Not tested together, so refused while the opt-in setting is on.
+            raise ValueError(
+                f"Resistance mode '{profile}' is off while the rep-counting test setting "
+                "(rep_detection_config) is on; use Standard"
+            )
         if profile in EXPERIMENTAL_PROFILES and not self.experimental_modes_enabled:
             raise ValueError(
                 f"Experimental resistance mode '{profile}' is disabled; opt in from Admin & System settings first"
@@ -4116,7 +4237,8 @@ class MotorBridge:
             effective_mod / 100.0 if profile in MODIFIER_PROFILES else 0.0
         )
         total_load = weight_lb * multiplier
-        if not math.isfinite(total_load) or total_load > self.max_weight or weight_lb < self.min_weight:
+        over = total_load > self.max_weight and not resend  # the peak below is checked either way
+        if not math.isfinite(total_load) or over or weight_lb < self.min_weight:
             raise ValueError(
                 f"Requested resistance {total_load:.1f}lb exceeds safety bounds "
                 f"({self.min_weight}-{self.max_weight}lb)"
@@ -4175,7 +4297,11 @@ class MotorBridge:
                         )
                         self._note_profile_sent(profile_obj)
                         await _finish_even_if_cancelled(
-                            _invoke_controller(self._controller.configure_resistance, profile_obj)
+                            self._send_motor_command(
+                                self._profile_label(),
+                                self._controller.configure_resistance,
+                                profile_obj,
+                            )
                         )
                         written = True
                     except ImportError:
@@ -4184,14 +4310,17 @@ class MotorBridge:
                         # A weight only, no mode: it doesn't replace the board's profile.
                         self._note_profile_sent(self.target_weight_lb)
                         await _finish_even_if_cancelled(
-                            _invoke_controller(
-                                self._controller.configure_resistance, self.target_weight_lb
+                            self._send_motor_command(
+                                self._profile_label(),
+                                self._controller.configure_resistance,
+                                self.target_weight_lb,
                             )
                         )
                 elif hasattr(self._controller, "set_profile") and callable(self._controller.set_profile):
                     self._note_profile_sent(None)
                     await _finish_even_if_cancelled(
-                        _invoke_controller(
+                        self._send_motor_command(
+                            self._profile_label(),
                             self._controller.set_profile,
                             weight_lb=self.target_weight_lb,
                             mode=self.profile_mode,
@@ -4207,6 +4336,26 @@ class MotorBridge:
             # modes off that is a supported one (experimental profiles are refused above), so a
             # pending revert to standard is done: the next enable must not overwrite it.
             self._pending_experimental_revert = False
+
+    def _profile_label(self) -> str:
+        return "profile %.1f lb %s +%d%%" % (
+            self.target_weight_lb,
+            self.profile_mode,
+            self.modifier_pct,
+        )
+
+    async def _send_motor_command(
+        self, label: str, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        """Send one profile / enable / disable command and log it at INFO once it was written.
+
+        These are rare (a few per set), unlike the ~30 Hz telemetry reads, which send nothing.
+        swolectl returns the written Frame, whose sequence number matches the board's replies.
+        """
+        result = await _invoke_controller(fn, *args, **kwargs)
+        seq = getattr(result, "sequence", None)
+        logger.info("Motor command sent: %s (seq %s)", label, "?" if seq is None else seq)
+        return result
 
     def _check_disengaged_for_load(self) -> None:
         """Raise MotorLoadRefused unless a ``require_disengaged`` load may go to the motor now."""
@@ -4380,11 +4529,16 @@ class MotorBridge:
         A write records the link it was sent on (_link_gen). If that link was retired while it
         ran (link loss, release_port()), it counts as failed whatever its outcome, and one that
         returns raises DisengageOnRetiredLinkError: its caller must not count the weight off
-        (e.g. a shielded write past a bring-up's lock whose stop was cancelled on link loss)."""
+        (e.g. a shielded write past a bring-up's lock whose stop was cancelled on link loss).
+
+        A write that returns is logged at INFO with its frame sequence number, as every profile
+        and enable write is (_send_motor_command())."""
+        label = "disable"
         if hasattr(ctrl, "disable_resistance") and callable(ctrl.disable_resistance):
             write: Any = ctrl.disable_resistance
         elif hasattr(ctrl, "disable_power") and callable(ctrl.disable_power):
             write = ctrl.disable_power
+            label += " (power)"
         else:
             write = None
         if not held:
@@ -4401,6 +4555,7 @@ class MotorBridge:
         in_thread = write is not None and not inspect.iscoroutinefunction(write)
         returned = False
         retired = False
+        result: Any = None  # the written frame, for the log line
         try:
             if in_thread:
                 # Cancelling the caller can't stop a worker thread's write: it stays on record
@@ -4409,14 +4564,14 @@ class MotorBridge:
                 fut.add_done_callback(
                     lambda f: self._off_write_thread_done(token, f, ctrl, link_gen)
                 )
-                await (
+                result = await (
                     _finish_even_if_cancelled(fut)
                     if keep_lock_if_cancelled
                     else asyncio.shield(fut)
                 )
             elif write is not None:
                 call = _invoke_controller(write)
-                await (_finish_even_if_cancelled(call) if keep_lock_if_cancelled else call)
+                result = await (_finish_even_if_cancelled(call) if keep_lock_if_cancelled else call)
             returned = True
         finally:
             mark = _rx_mark(ctrl)
@@ -4440,6 +4595,9 @@ class MotorBridge:
             else:
                 self._off_write_failed = True
                 self._rearm_held_cutoffs()  # failed: the held cutoffs may send it again
+        if returned and write is not None:
+            seq = getattr(result, "sequence", None)
+            logger.info("Motor command sent: %s (seq %s)", label, "?" if seq is None else seq)
         if retired:
             raise DisengageOnRetiredLinkError(
                 "disengage write returned after its link was retired (link lost or released); "
@@ -4476,6 +4634,7 @@ class MotorBridge:
         if self._maintenance_lock_active():
             raise RuntimeError("Cannot enable resistance: system update maintenance lock active")
         self._check_engage_block()
+        self._refuse_engage_during_unconfirmed_stop()
         if self.state == "FAULT":
             raise RuntimeError("Cannot enable resistance: Motor controller in FAULT state")
         if self.state == "STOCK_MODE":
@@ -4483,6 +4642,7 @@ class MotorBridge:
         # If experimental modes were disabled while a lift was in progress (or an earlier revert
         # write failed), ensure the motor never re-engages with a stale experimental profile.
         # Never mutate the profile if weight is already engaged (e.g., repeated enable_weight).
+        reverted = False
         if (not self.experimental_modes_enabled and self.profile_mode in EXPERIMENTAL_PROFILES) or (
             self._pending_experimental_revert
         ):
@@ -4492,11 +4652,33 @@ class MotorBridge:
                 raise RuntimeError("Cannot reset experimental profile before board disengagement is confirmed")
             await self._set_target_weight_unlocked(self.target_weight_lb, "standard", 0)
             self._pending_experimental_revert = False
+            reverted = True
         self._last_enable_cmd_ts = time.monotonic()
+        engage_sent = False
         if self._controller and not self.mock_mode:
-            if getattr(self._controller, "configured_profile", None) is None:
+            # Send the current profile right before an enable that turns the weight on, not only
+            # when the controller has none: what the board holds may not be what the daemon
+            # reports (a restarted daemon starts at the minimum while the board or the kiosk still
+            # has the old weight; once on a Tonal V1 an enable after a restart gave no
+            # resistance). Same command lock, so nothing can change the profile between the two
+            # writes. A repeated enable, with the weight already on, writes none to the loaded
+            # motor. The exception is a controller with no profile on record, as before: what the
+            # board holds is unknown then, and must not stay on under the daemon's target.
+            # Read the echo verdict first: the resend starts a new write, which
+            # resets it.
+            echo_mismatched = self._profile_echo.state == PROFILE_ECHO_MISMATCH
+            # Not on after an engage the board never confirmed: it was turned off again, and counts
+            # as on only until the board says so (_check_silent_engage_stop()).
+            already_on = (
+                self.weight_enabled and self._engage_silent_stop_at is None
+            ) or self._hardware_reports_engaged()
+            no_profile = getattr(self._controller, "configured_profile", None) is None
+            # This is the new enable _check_silent_engage_stop() waits for: it gets the full wait,
+            # not what the commands before it on the lock left of it.
+            self._engage_stop_held_since = None
+            if not reverted and (no_profile or not already_on):  # a revert just wrote it
                 await self._set_target_weight_unlocked(
-                    self.target_weight_lb, self.profile_mode, self.modifier_pct
+                    self.target_weight_lb, self.profile_mode, self.modifier_pct, resend=True
                 )
             # The telemetry loop declares link loss without _cmd_lock, so it can happen while the
             # profile write above runs in a worker thread. Don't send the enable after that.
@@ -4510,11 +4692,13 @@ class MotorBridge:
             # begin): check it again, so an enable that passed the first check isn't sent into a
             # switch.
             self._check_engage_block()
-            # Nor does an app's hold (an off-Tonal step shown meanwhile): a button press it holds
-            # now isn't engaged either. An app's own enable is never held.
+            # The engage check can fire while that write runs; its disengage waits for this lock.
+            self._refuse_engage_during_unconfirmed_stop()
+            # An app's hold (an off-Tonal step shown meanwhile) can begin then too: a button press
+            # it holds now isn't engaged either. An app's own enable is never held.
             if from_button:
                 self._check_button_engage_allowed()
-            if self._profile_echo.state == PROFILE_ECHO_MISMATCH:
+            if echo_mismatched or self._profile_echo.state == PROFILE_ECHO_MISMATCH:
                 # Report only (see _ProfileEchoTracker): the engage goes ahead.
                 logger.warning(
                     "Engaging while the motor board's last profile echo (0x1023) does not match "
@@ -4524,11 +4708,13 @@ class MotorBridge:
                 if hasattr(self._controller, "enable_resistance") and callable(
                     self._controller.enable_resistance
                 ):
-                    await _invoke_controller(self._controller.enable_resistance)
+                    await self._send_motor_command("enable", self._controller.enable_resistance)
+                    engage_sent = True
                 elif hasattr(self._controller, "enable_power") and callable(
                     self._controller.enable_power
                 ):
-                    await _invoke_controller(self._controller.enable_power)
+                    await self._send_motor_command("enable (power)", self._controller.enable_power)
+                    engage_sent = True
             except Exception as exc:
                 if self._link_lost or self._is_link_error(exc) or self._is_short_write(exc):
                     # The write failed mid-way or the link dropped under it, so the enable may
@@ -4585,6 +4771,25 @@ class MotorBridge:
                 raise RuntimeError(
                     "Cannot enable resistance: Motor controller entered FAULT during the enable"
                 )
+            # A repeated enable whose write was running when the engage check fired: the check's
+            # disengage is queued behind this lock and comes after it. Don't report an "on" that is
+            # about to be turned off.
+            self._refuse_engage_during_unconfirmed_stop()
+        unconfirmed_already = (
+            self._engage_pending_since is not None
+            and self.weight_enabled
+            and self.state == "ACTIVE_WEIGHT_ON"
+        )
+        if engage_sent and not unconfirmed_already:
+            # The telemetry loop checks that the board's latch comes on (_check_engage_confirmed).
+            # A repeated enable while the weight is on and still unconfirmed keeps the first one's
+            # deadline, so a client sending enables can't put the check off.
+            sent_at = time.monotonic()
+            self._engage_pending_since = sent_at
+            self._engage_mark = _rx_mark(self._controller)
+            self._engage_report_due = sent_at + ENGAGE_CONFIRM_GRACE_SEC
+            self._forget_latch()  # this enable has to be confirmed by the latch again
+            self._engage_silent_stop_at = None  # this enable gets a check of its own
         self.weight_enabled = True
         self.state = "ACTIVE_WEIGHT_ON"
         self._last_cable_activity_ts = time.monotonic()
@@ -4630,6 +4835,7 @@ class MotorBridge:
             self._bar_tilt_start_time = None
         self._mock_sim.clear_bar_tilt()
         self.last_interaction = time.monotonic()
+        self._clear_engage_check()
         if self._link_lost and not self.mock_mode:
             # Writes to the dead link only fail with EIO. The board may keep its last resistance
             # meanwhile; the reconnect sends a disengage before anything else.
@@ -6304,6 +6510,235 @@ class MotorBridge:
             "persisted": self._expected_persisted,
         }
 
+    async def set_exercise(
+        self,
+        exercise_id: Optional[str] = None,
+        catalog_key: Optional[str] = None,
+        name: Optional[str] = None,
+        sides: Optional[str] = None,
+        rep_profile: Optional[str] = None,
+        rep_start: Optional[str] = None,
+    ) -> dict:
+        """An app declares the exercise it shows. With ``daemon.rep_detection_config`` on, the
+        board gets stock's rep-detection preset for it (message 0x0014): short range for calf
+        raises and shrugs, normal otherwise (with the start word from rep_profiles). A board that
+        still has its own start-up settings keeps them until the first short-range move: the
+        normal preset is only for taking a preset back (NOT_NEEDED, see _rep_preset_may_be_set()).
+
+        An app chooses the preset (and may say where the rep starts), never the bytes. Sent at
+        most once per declaration and only when it differs from what this link last got, never
+        while the weight is (or may be) on: only in IDLE_WEIGHT_OFF with the daemon's flag off
+        and the board's latch reading off, a live link and no maintenance lock.
+
+        It never waits for the command lock: if anything holds it (a bring-up, a reconnect, an
+        enable, a weight change) this attempt is skipped with BUSY, not queued, so it can't hold up
+        a WEIGHT OFF behind it. An attempt skipped for a reason that passes (BUSY, the weight on,
+        a fault) is made again every _REP_CFG_RETRY_SEC, each one just as unwilling to wait, until it goes
+        out or another exercise is declared (_schedule_rep_detection_resend(), which also sends the
+        current one again on a new link). A failed write is logged, not retried, and changes no
+        motor state. Raises ValueError for an unknown ``rep_profile`` or ``rep_start``.
+        """
+        from src.rep_profiles import (
+            build_rep_detection_config,
+            resolve_rep_profile,
+            resolve_rep_start,
+        )
+
+        exercise_id = _clean_exercise_text(exercise_id)
+        catalog_key = _clean_exercise_text(catalog_key)
+        name = _clean_exercise_text(name)
+        profile = resolve_rep_profile(exercise_id, catalog_key, rep_profile, name)
+        start_at = resolve_rep_start(catalog_key, name, rep_start)
+        config = build_rep_detection_config(profile, sides, start_at)
+        self.current_exercise = {
+            "exercise_id": exercise_id,
+            "catalog_key": catalog_key,
+            "name": name,
+            "rep_profile": profile,
+            "config": config,
+        }
+        declared = self.current_exercise
+        result = await self._send_rep_detection_config(
+            config, profile, name or catalog_key or exercise_id
+        )
+        if self._rep_detection_retry_worthwhile(result) and self.current_exercise is declared:
+            self._schedule_rep_detection_resend("retry")
+        return result
+
+    @staticmethod
+    def _rep_detection_retry_worthwhile(result: dict) -> bool:
+        """Whether an attempt was skipped for something that passes (_REP_CFG_FINAL_REASONS)."""
+        return not result["sent"] and result.get("reason") not in _REP_CFG_FINAL_REASONS
+
+    def _rep_preset_may_be_set(self, ctrl: Any) -> bool:
+        """Whether the board on ``ctrl`` may hold a rep-detection preset. No after a cold start seen
+        on this link (it announced its firmware) until one is sent; yes on a link to a board that
+        was already running, which may have got one from an earlier daemon or the Stock app."""
+        if self._rep_preset_ctrl is not ctrl:
+            self._rep_preset_ctrl = ctrl
+            self._rep_preset_set = self._firmware_verified_by != FIRMWARE_VERIFIED_BY_ANNOUNCEMENT
+        return self._rep_preset_set
+
+    async def _send_rep_detection_config(
+        self, config: Any, profile: str, label: Optional[str], why: str = "", quiet: bool = False
+    ) -> dict:
+        """One attempt to send ``config``; never waits for _cmd_lock (BUSY instead)."""
+        payload = config.encode()
+        start = int(getattr(config, "mov_start_at_min_or_max", 0))
+        current = self.current_exercise or {}
+        result: Dict[str, Any] = {
+            "exercise_id": current.get("exercise_id"),
+            "rep_profile": profile,
+            "rep_start": {-1: "min", 1: "max"}.get(start),
+            "rep_detection_config": self.rep_detection_config_enabled,
+            "sent": False,
+        }
+        label = label or "unknown"
+
+        def not_sent(reason: str, detail: str = "") -> dict:
+            result["reason"] = reason
+            if self.rep_detection_config_enabled and reason not in ("UNCHANGED", "NOT_NEEDED"):
+                # Retries come twice a second: only the first skip is worth a line.
+                logger.log(
+                    logging.DEBUG if quiet else logging.INFO,
+                    "Rep detection config (%s) for %s%s not sent: %s%s",
+                    profile,
+                    label,
+                    why,
+                    reason,
+                    f" ({detail})" if detail else "",
+                )
+            return result
+
+        if not self.rep_detection_config_enabled:
+            return not_sent("DISABLED")
+        if self.mock_mode:
+            return not_sent("MOCK")
+        if not self._motor_commands_allowed():
+            return not_sent("READ_ONLY")
+        # Fail fast, before the lock: these are checked again under it.
+        reason = self._rep_detection_block_reason()
+        if reason is not None:
+            return not_sent(reason)
+        if self._cmd_lock.locked():  # also while it is being handed to a waiter
+            # A bring-up, reconnect, enable or weight change is running or queued. Don't queue
+            # behind it; the next declaration tries again. The other way round, a WEIGHT OFF waits
+            # for the write below, as for any write (1 s at most, transport.py; the weight is off).
+            return not_sent("BUSY")
+        # No await between the check above and here, so this acquires without waiting.
+        async with self._cmd_lock:
+            reason = self._rep_detection_block_reason()
+            if reason is not None:
+                return not_sent(reason)
+            ctrl = self._controller
+            send = getattr(ctrl, "configure_rep_detection", None)
+            if not callable(send):
+                return not_sent("UNSUPPORTED")
+            sent = self._rep_cfg_sent
+            if sent is not None and sent[0] is ctrl and sent[1] == payload:
+                return not_sent("UNCHANGED")
+            if profile != "short" and not self._rep_preset_may_be_set(ctrl):
+                return not_sent("NOT_NEEDED")
+            self._rep_preset_may_be_set(ctrl)  # decided for this link before the write below
+            self._rep_preset_set = True  # also if the write fails: the board may have got it
+            # Unknown what the board holds until the write returns, also if this is cancelled
+            # meanwhile or the write fails: the next declaration then sends again.
+            self._rep_cfg_sent = None
+            try:
+                await _finish_even_if_cancelled(_invoke_controller(send, config))
+            except Exception as exc:  # noqa: BLE001 - optional message: log, never escalate
+                logger.warning(
+                    "Rep detection config (%s) for %s failed to send: %s", profile, label, exc
+                )
+                result["message"] = str(exc)
+                return not_sent("SEND_FAILED")
+            self._rep_cfg_sent = (ctrl, payload, profile)
+        logger.info(
+            "Rep detection config sent (0x0014): %s for %s%s, start %s, payload %s",
+            profile,
+            label,
+            why,
+            result["rep_start"],
+            payload.hex(),
+        )
+        result["sent"] = True
+        return result
+
+    def _schedule_rep_detection_resend(self, why: str) -> None:
+        """Send the current exercise's preset from a task of its own, so the caller (a declaration,
+        the telemetry loop's reconnect, initialize()) never waits for it: after a bring-up or
+        reconnect that confirmed the weight off (the board may have reset, or the Stock app may have
+        sent its own), or after an attempt skipped for a reason that passes. It tries until one
+        attempt goes out or is refused for good, always for the exercise declared by then. One such
+        task at a time; each attempt makes all the usual checks and never waits for the lock.
+        """
+        if not self.rep_detection_config_enabled or self.mock_mode or self.current_exercise is None:
+            return
+        task = self._rep_resend_task
+        if task is not None and not task.done():
+            return  # it sends the exercise declared by its next attempt: no pile-up
+
+        async def resend() -> None:
+            quiet = why == "retry"
+            if quiet:
+                await asyncio.sleep(_REP_CFG_RETRY_SEC)
+            while True:
+                current = self.current_exercise
+                if current is None:
+                    return
+                label = current.get("name") or current.get("catalog_key") or current.get("exercise_id")
+                try:
+                    result = await self._send_rep_detection_config(
+                        current["config"], current["rep_profile"], label, why=f" ({why})", quiet=quiet
+                    )
+                except Exception as exc:  # noqa: BLE001 - optional message: log, never escalate
+                    logger.warning("Rep detection config resend (%s) failed: %s", why, exc)
+                    return
+                if self.current_exercise is current and not self._rep_detection_retry_worthwhile(result):
+                    return
+                quiet = True
+                await asyncio.sleep(_REP_CFG_RETRY_SEC)
+
+        try:
+            self._rep_resend_task = asyncio.ensure_future(resend())
+        except RuntimeError:  # no running loop (sync tests): nothing to do
+            self._rep_resend_task = None
+
+    def _rep_detection_block_reason(self) -> Optional[str]:
+        """Why a rep-detection config can't go to the board now (None: it may). Checked before
+        the lock (fail fast) and again under it."""
+        if self._controller is None:
+            return "NO_LINK"
+        if self._link_lost:
+            return "LINK_LOST"
+        if self.maintenance_locked:
+            return "MAINTENANCE"
+        if self.weight_enabled or self._hardware_reports_engaged():
+            return "ENGAGED"
+        if self.state != "IDLE_WEIGHT_OFF":
+            # Only a brought-up link with the weight off; not FAULT, STOCK_MODE, DISCONNECTED.
+            return "STATE_" + str(self.state)
+        if not self._read_only_latch_off():
+            # Must read off in the newest sample; no sample yet is not "off".
+            return "LATCH_UNKNOWN"
+        if not self._latest_disengage_write_confirmed():
+            # That sample may be from before the last WEIGHT OFF: the next one tells (a retry).
+            return "OFF_UNCONFIRMED"
+        return None
+
+    def rep_detection_state(self) -> dict:
+        sent = self._rep_cfg_sent
+        current = self.current_exercise or {}
+        config = current.get("config")
+        start = getattr(config, "mov_start_at_min_or_max", None)
+        return {
+            "enabled": self.rep_detection_config_enabled,
+            "exercise": current.get("name") or current.get("catalog_key") or current.get("exercise_id"),
+            "rep_profile": current.get("rep_profile"),
+            "rep_start": {-1: "min", 1: "max"}.get(start) if start is not None else None,
+            "sent_profile": sent[2] if sent is not None and sent[0] is self._controller else None,
+        }
+
     def set_arm_positions(
         self,
         height_left: int,
@@ -6916,6 +7351,7 @@ class MotorBridge:
                 if self._disengage_unconfirmed_since(off_writes):
                     self.weight_enabled = True
                 raise
+            self._clear_engage_check()
             self._link_lost = False
             self._link_io_errors = 0
             # The commit: no await from here on. Its disengage was confirmed before the arm-sensor
@@ -6967,6 +7403,9 @@ class MotorBridge:
                 "timestamp": time.time(),
             }
         )
+        # The new link's board may have reset, so the opt-in rep-detection preset goes once more, in
+        # its own task: at once after a confirmed-off reconnect, else when the weight is known off.
+        self._schedule_rep_detection_resend("after reconnect")
         return True
 
     async def _link_recovery_step(self) -> None:
@@ -6977,6 +7416,8 @@ class MotorBridge:
             await self._try_reconnect()
 
     UNCOMMANDED_LATCH_GRACE_SEC = 0.5
+    # How long the next disengage of an unconfirmed engage lets commands on _cmd_lock go first.
+    ENGAGE_STOP_LOCK_WAIT_SEC = 0.5
     ENABLE_CMD_SETTLE_SEC = 1.5
 
     async def _check_uncommanded_engage(self, hw_enabled: bool) -> bool:
@@ -7033,6 +7474,269 @@ class MotorBridge:
             }
         )
         self._dispatch_loop_stop("Uncommanded-engage guard", now, escalates=False)
+        return True
+
+    def _refuse_engage_during_unconfirmed_stop(self) -> None:
+        """Raise while the disengage of an unconfirmed engage, or of one the board ended by itself,
+        is still on its way: an enable that was queued or running when the check fired must not
+        engage after the safety_event, only to be turned off by that disengage."""
+        task = self._loop_stop_task
+        if task is None or task.done():
+            return
+        if self._loop_stop_kind == "Dropped-latch check":
+            raise RuntimeError(
+                "Cannot enable resistance: the motor board turned the weight off by itself, and it "
+                "is being turned off here too; engage again"
+            )
+        if self._loop_stop_kind == "Engage-confirm check":
+            raise RuntimeError(
+                "Cannot enable resistance: the last engage was not confirmed and is being turned "
+                "off; engage again"
+            )
+
+    def _clear_engage_check(self) -> None:
+        self._engage_pending_since = None
+        self._engage_mark = None
+        self._engage_report_due = None
+        self._forget_latch()  # it confirmed the engage that is over
+
+    def _check_silent_engage_stop(self) -> bool:
+        """After _check_engage_confirmed() turned off an engage the board never confirmed: report
+        the weight off only once a sample sent after the disengage reads the latch off. Until
+        then it is sent again every ENGAGE_CONFIRM_GRACE_SEC, and as soon as the uncommanded-engage
+        guard would when such a sample reads the latch on (the board took the enable late).
+        Returns True when it sent one.
+
+        While _cmd_lock is held it waits, as that may be a new enable, but for no longer than
+        ENGAGE_STOP_LOCK_WAIT_SEC: commands that follow each other without a gap hand the lock on
+        and never leave it free. Then it takes its place in the queue. An enable still ahead of it
+        there is refused (_refuse_engage_during_unconfirmed_stop()), not turned off unseen."""
+        if self._engage_silent_stop_at is None:
+            self._engage_stop_held_since = None
+            return False
+        if not self.weight_enabled or self.state != "ACTIVE_WEIGHT_ON":
+            self._engage_silent_stop_at = None  # turned off, or FAULT / STOCK_MODE
+            self._engage_stop_held_since = None
+            return False
+        now = time.monotonic()
+        if self._loop_stop_busy(now):
+            self._engage_silent_stop_at = now  # the next one counts from when this one ended
+            self._engage_stop_held_since = None
+            return False
+        if not self._cmd_lock.locked():
+            self._engage_stop_held_since = None
+        else:
+            if self._engage_stop_held_since is None:
+                self._engage_stop_held_since = now
+            if now - self._engage_stop_held_since < self.ENGAGE_STOP_LOCK_WAIT_SEC:
+                return False
+        confirmed = self._latest_disengage_write_confirmed()
+        wait = ENGAGE_CONFIRM_GRACE_SEC
+        sample = getattr(self._controller, "telemetry", None)
+        boundary = self._off_write_boundary
+        if getattr(sample, "device_enabled", None) is True and boundary is not None:
+            rx = _rx_order_of(self._controller)
+            if rx is not None and rx.after(sample, boundary):
+                wait = self.UNCOMMANDED_LATCH_GRACE_SEC
+        if not confirmed and now - self._engage_silent_stop_at < wait:
+            return False
+        self._engage_silent_stop_at = None if confirmed else now
+        self._engage_stop_held_since = None
+        self._dispatch_loop_stop(
+            "Engage-confirm check", now, report_off=confirmed, escalates=False
+        )
+        return True
+
+    def _engage_sample_summary(self, sample: Any, fresh: bool) -> str:
+        """The board's latch and applied weight in ``sample``, for the engage log lines.
+
+        applied_resistance_lb is the board's one weight value (swolectl: total_weight_lb, word 2
+        of 0x1024). It is what each cable pulls (the profile's base weight is per cable,
+        DECISIONS.md section 15), so the line says "per cable"; nothing measures each cable's
+        force.
+        """
+        if sample is None or not fresh:
+            return "no telemetry sample sent since the enable"
+
+        def num(name: str) -> str:
+            value = getattr(sample, name, None)
+            return "?" if value is None else "%.1f" % float(value)
+
+        latch = getattr(sample, "device_enabled", None)
+        return "latch %s, applied %s lb per cable, motor tension %s lb" % (
+            "?" if latch is None else ("on" if latch else "off"),
+            num("applied_resistance_lb"),
+            num("motor_tension_lb"),
+        )
+
+    async def _check_engage_confirmed(self) -> bool:
+        """Turn the weight off in the daemon's state if the board never latched on after an enable.
+
+        The counterpart of _check_uncommanded_engage: there the board is on and the daemon thinks
+        it is off, here the daemon thinks it is on (``weight_enabled``, ACTIVE_WEIGHT_ON in
+        /health) and no telemetry sample sent after the enable write returned has shown the
+        board's latch on within ENGAGE_CONFIRM_GRACE_SEC. A sample sent before that never
+        counts, also one still in the receive buffer and decoded later, so a stale latch-on
+        reading can't confirm it (the receive-order rule of _wait_for_board_resistance_off, see
+        _RxOrder; without a receive-order record nothing counts). Then it logs CRITICAL,
+        broadcasts a safety_event and sends a disengage (so the board holds no pending enable
+        and the next engage starts from off). It does not retry the enable. Returns True when it
+        fired.
+
+        The weight counts as on until a sample sent after the disengage reads the latch off
+        (_check_silent_engage_stop()): normally the next one, a few hundredths of a second later.
+
+        The disengage is a telemetry-loop stop like the uncommanded-engage guard's
+        (_dispatch_loop_stop(), not awaited): the loop keeps polling the reader and the heartbeat
+        while it waits for _cmd_lock or the write, and a stuck write is supervised
+        (_supervise_loop_stop()). While another loop stop is in flight it decides again on a later
+        tick (a disengage among them clears this check). A failed disengage is logged; it left
+        weight_enabled True and FAULT (see _disable_resistance_unlocked()), so /health shows
+        FAULT and the next disengage (the kiosk, the heartbeat watchdog, the inactivity cutoff)
+        retries it.
+
+        Either way, once, ENGAGE_CONFIRM_GRACE_SEC after the enable it logs the board's latch and
+        applied weight against the target at INFO, so a device log can tell "latch on, no
+        resistance" from "latch off". It only logs the applied weight, it doesn't judge it: that
+        field is the board's own weight value, and nothing shows it reads ~0 when the board
+        latched but holds no force. After that, nothing more is watched for this enable.
+        """
+        if self._check_silent_engage_stop():
+            return True
+        pending = self._engage_pending_since
+        if pending is None and self._engage_report_due is None:
+            return False
+        if not self.weight_enabled or self.state != "ACTIVE_WEIGHT_ON":
+            # Turned off, or FAULT / STOCK_MODE: nothing to confirm any more.
+            self._clear_engage_check()
+            return False
+        ctrl = None if self.mock_mode else self._controller
+        if ctrl is None or not hasattr(ctrl, "telemetry"):
+            self._clear_engage_check()  # can't be observed: don't judge
+            return False
+        sample = getattr(ctrl, "telemetry", None)
+        rx = _rx_order_of(ctrl)
+        fresh = sample is not None and rx is not None and rx.after(sample, self._engage_mark)
+        now = time.monotonic()
+        if pending is not None and fresh:
+            latch = getattr(sample, "device_enabled", None)
+            if latch is None:
+                self._clear_engage_check()  # telemetry without the latch field: don't judge
+                return False
+            if latch:
+                self._latched_ctrl = ctrl  # watched from now on (_check_dropped_latch)
+                self._latch_off_after = now
+                self._engage_pending_since = None
+                logger.info("Board latched on %.2f s after enable", now - pending)
+                pending = None
+        if pending is None:
+            due = self._engage_report_due
+            if due is not None and now >= due:
+                self._engage_report_due = None
+                logger.info(
+                    "Engage check %.1f s after enable: %s; target %.1f lb %s",
+                    ENGAGE_CONFIRM_GRACE_SEC,
+                    self._engage_sample_summary(sample, fresh),
+                    self.target_weight_lb,
+                    self.profile_mode,
+                )
+            return False
+        if now - pending < ENGAGE_CONFIRM_GRACE_SEC:
+            return False
+        if self._loop_stop_busy(now):
+            return False  # not handled: decided again once that stop has ended
+        self._clear_engage_check()
+        logger.critical(
+            "Motor board did not engage after enable: no telemetry since the enable showed "
+            "its latch on within %.1f s (%s; target %.1f lb %s). Turning it off; it counts as on "
+            "until the board says it is off. Engage again to retry.",
+            now - pending,
+            self._engage_sample_summary(sample, fresh),
+            self.target_weight_lb,
+            self.profile_mode,
+        )
+        self._emit_event(
+            {
+                "type": "safety_event",
+                "reason": "ENGAGE_NOT_CONFIRMED",
+                "grace_sec": ENGAGE_CONFIRM_GRACE_SEC,
+                "target_weight_lb": self.target_weight_lb,
+                "timestamp": time.time(),
+            }
+        )
+        # A returned write doesn't show the board off, nor does a sample from before it: the board may
+        # have taken the enable late. The next sample after the disengage decides.
+        self._engage_silent_stop_at = now
+        self._dispatch_loop_stop("Engage-confirm check", now, report_off=False, escalates=False)
+        return True
+
+    def _forget_latch(self) -> None:
+        self._latched_ctrl = None
+
+    async def _check_dropped_latch(self) -> bool:
+        """Turn the weight off in the daemon's state if the board turned it off by itself.
+
+        The third case next to _check_uncommanded_engage and _check_engage_confirmed: the board's
+        latch confirmed this engage, and now reads off with no disengage from the daemon. Left
+        alone, /health would keep saying ACTIVE_WEIGHT_ON, and the next handle press would be
+        taken for a WEIGHT OFF although the board turns its latch on for it.
+
+        The latch must read off for LATCH_DROP_DEBOUNCE_SEC in at least LATCH_DROP_SAMPLES new
+        samples in a row, timed by when they arrived (_RxOrder.latch_off_run()), so neither a slow
+        tick nor silence counts. A latch that reads on or unknown starts that over, and so do a command holding
+        _cmd_lock, a disengage write still running and a button press within that time: a handle
+        press turns the latch off before the daemon handles it, and is left to its own toggle.
+        Then it logs WARNING, broadcasts a safety_event and sends a disengage, a telemetry-loop
+        stop like the other two checks', so the board and the daemon agree. It never enables.
+        Returns True when it fired.
+        """
+        ctrl = self._latched_ctrl
+        if ctrl is None:
+            return False
+        if (
+            not self.weight_enabled
+            or self.state != "ACTIVE_WEIGHT_ON"
+            or ctrl is not self._controller
+            or self._link_lost
+            or self._read_only_link()
+        ):
+            self._forget_latch()
+            return False
+        now = time.monotonic()
+        if (
+            self._cmd_lock.locked()
+            or self._off_writes_running_on(ctrl)
+            or now - self._last_mcb_button_ts < LATCH_DROP_DEBOUNCE_SEC
+        ):
+            self._latch_off_after = now  # a sample from before this has passed starts nothing
+            return False
+        rx = _rx_order_of(ctrl)
+        # Not within a press's time either, also when no tick came then.
+        after = max(self._latch_off_after, self._last_mcb_button_ts + LATCH_DROP_DEBOUNCE_SEC)
+        samples, off_for = (0, 0.0) if rx is None else rx.latch_off_run(after)
+        if off_for < LATCH_DROP_DEBOUNCE_SEC or samples < LATCH_DROP_SAMPLES:
+            return False
+        if self._loop_stop_busy(now):
+            return False  # not handled: decided again once that stop has ended
+        self._forget_latch()
+        logger.warning(
+            "Motor board turned the weight off by itself: its latch has read off for %.1f s "
+            "with no disengage from the daemon (target %.1f lb %s). Turning the weight off; "
+            "engage again to continue.",
+            off_for,
+            self.target_weight_lb,
+            self.profile_mode,
+        )
+        self._emit_event(
+            {
+                "type": "safety_event",
+                "reason": "MOTOR_BOARD_WEIGHT_OFF",
+                "target_weight_lb": self.target_weight_lb,
+                "profile_mode": self.profile_mode,
+                "timestamp": time.time(),
+            }
+        )
+        self._dispatch_loop_stop("Dropped-latch check", now, escalates=False)
         return True
 
     def _loop_stop_busy(self, now: float) -> bool:
@@ -7632,6 +8336,8 @@ class MotorBridge:
                     frame = self._build_frame_from_swolectl()
 
                 await self._check_uncommanded_engage(bool(frame.weight_enabled))
+                await self._check_engage_confirmed()
+                await self._check_dropped_latch()
                 await self._check_bar_tilt_safety(
                     frame.left_cable.position, frame.right_cable.position
                 )
@@ -7989,6 +8695,11 @@ class MotorBridge:
                 self._link_lost = False
                 self._link_io_errors = 0
                 self.state = "STOCK_MODE"
+                # Nothing to send a preset to until the next bring-up, which starts the resend again.
+                # It can't be writing now: a preset goes out under _cmd_lock, held here.
+                if self._rep_resend_task is not None:
+                    self._rep_resend_task.cancel()
+                    self._rep_resend_task = None
             finally:
                 self._retire_link_stops("motor released to Stock mode")
                 self._loop_stops_blocked = False

@@ -24,6 +24,7 @@ import com.swonal.kiosk.heartrate.HeartRateRecorder
 import com.swonal.kiosk.heartrate.HeartRateZones
 import com.swonal.kiosk.integrations.LocalHomeAssistantClient
 import com.swonal.kiosk.model.*
+import com.swonal.kiosk.model.SidesLabel
 import com.swonal.kiosk.ui.history.CelebrationGuard
 import com.swonal.kiosk.ui.history.PrCelebration
 import com.swonal.kiosk.music.LocalLanMusicProviders
@@ -2262,6 +2263,14 @@ class SwonalRepository(
             }
 
             managedJobs += scope.launch {
+                // For how the motor board counts reps. Not while locked or before the library loads: it keeps the last.
+                _uiStateFlow.map { ui ->
+                    if (ui.authRequired || !ui.exercisesLoaded) null
+                    else ui.activeExercise?.let { ShownExercise(it.id, it.catalogKey, it.name, SidesLabel.sidesOf(it)) } ?: ShownExercise.NONE
+                }.distinctUntilChanged().collect { shown -> shown?.let(localDaemon::setShownExercise) }
+            }
+
+            managedJobs += scope.launch {
                 localDaemon.localTelemetryFrames.collect { (frame, receivedNanoTime) ->
                     lastLocalTelemetryAtMs = monotonicNowMs()
                     val receivedAtMs = nanoTimeToMonotonicMs(receivedNanoTime)
@@ -2307,6 +2316,7 @@ class SwonalRepository(
                     emitLocalBroadcast("safety_event") {
                         put("reason", event.reason)
                         event.delta?.let { put("delta", it) }
+                        event.profileMode?.let { put("profile_mode", it) }
                         put("timestamp", event.timestamp)
                     }
                 }
