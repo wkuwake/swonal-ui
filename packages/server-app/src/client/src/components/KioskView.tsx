@@ -102,7 +102,7 @@ import {
   EXPERIMENTAL_DYNAMIC_MODES,
   HomeAssistantBusStatus,
   modeSupportsModifier,
-  isBarTilt,
+  isBarTilt, isMotorFault,
 } from '../types';
 import { soundEngine } from '../utils/soundEngine';
 import { programSideTag, sidesOf, sidesTag, upNextLabel } from '../utils/sidesLabel';
@@ -1074,7 +1074,8 @@ export const KioskView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }) =>
     }
   };
 
-  const tilt = isBarTilt(safetyEvent);
+  const motorFault = isMotorFault(telemetry);
+  const tilt = isBarTilt(safetyEvent) && !motorFault;
   const isLightTheme =
     activeUser?.themeMode === 'light' ||
     (activeUser?.themeMode === 'system' &&
@@ -1551,10 +1552,12 @@ export const KioskView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }) =>
               {tilt ? <Info size={28} className="shrink-0" style={{ color: 'var(--accent-ink)' }} /> : <AlertTriangle size={28} className="text-red-400 shrink-0" />}
               <div>
                 <p className="text-lg font-black tracking-wide">
-                  {tilt ? 'Bar tilted' : `SAFETY CUTOUT TRIGGERED: ${safetyEvent.reason}`}
+                  {tilt ? 'Bar tilted' : `${motorFault ? 'MOTOR FAULT' : 'SAFETY CUTOUT TRIGGERED'}: ${safetyEvent.reason}`}
                 </p>
                 <p className="text-sm opacity-90">
-                  {!tilt
+                  {motorFault
+                    ? 'The motor is locked in a safety fault, so the weight may still be on. Keep clear of the cables and recover the motor on the kiosk.'
+                    : !tilt
                     ? 'Resistance safely disabled. Check the cables before re-engaging weight.'
                     : telemetry.weight_enabled
                       ? "The bar wasn't level, so the weight is turning off."

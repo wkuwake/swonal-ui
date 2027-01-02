@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isBarTilt } from '../src/client/src/types';
+import { isBarTilt, isMotorFault } from '../src/client/src/types';
 import { shownCutout, withoutBarTilt } from '../src/client/src/utils/safetyNotice';
 import { assistAddsToMode, pillModePick } from '../src/client/src/utils/modePicks';
 
@@ -88,6 +88,14 @@ describe('SAFETY nothing covers or moves the web kiosk WEIGHT OFF', () => {
     expect(isBarTilt(null)).toBe(false);
     expect(view).toContain("tilt ? 'surface-card' : `border-2 border-red-500");
     expect(hook).toContain('setSafetyEvent((shown) => shownCutout(shown, cutout));');
+  });
+
+  it("shows a bar tilt in red while the motor is in a fault, but not for a refused press's own check", () => {
+    expect(isMotorFault({ motor_state: 'FAULT' })).toBe(true);
+    expect(isMotorFault({ motor_state: 'FAULT', held_press_confirming: true })).toBe(false);
+    expect(isMotorFault({ motor_state: 'IDLE_WEIGHT_OFF' })).toBe(false);
+    expect(isMotorFault({})).toBe(false);
+    expect(view).toContain('const tilt = isBarTilt(safetyEvent) && !motorFault;');
   });
 
   it('ends a bar tilt as a live frame shows the weight back on, and no other cutout', () => {

@@ -255,6 +255,10 @@ export interface TelemetryFrame {
   };
   /** Set by the server on a frame replayed from its cache rather than just sent by the daemon. */
   snapshot?: boolean;
+  /** FAULT: the motor couldn't confirm a command, so the weight may still be on. Missing from an older daemon. */
+  motor_state?: string | null;
+  /** FAULT only while a refused handle or bar press confirms its weight off: no fault to show. */
+  held_press_confirming?: boolean;
   /**
    * Where server-app relayed it from: the daemon its commands go to (with that link's [daemonLinkId]) or a paired
    * kiosk (merged over the daemon's last frame). Missing from a kiosk's own server and from cached snapshots.
@@ -292,6 +296,9 @@ export interface SafetyEvent {
   delta?: number;
   timestamp: number;
 }
+
+export const isMotorFault = (frame: Pick<TelemetryFrame, 'motor_state' | 'held_press_confirming'>): boolean =>
+  frame.motor_state === 'FAULT' && !frame.held_press_confirming;
 
 /** The bar wasn't level, so the weight turned off: normal use, not a fault. Turning the weight back on clears it. */
 export const isBarTilt = (event: SafetyEvent | null): boolean => event?.reason === 'BAR_TILT_CUTOUT';
