@@ -3,6 +3,7 @@ package com.swonal.kiosk.net
 import android.content.Context
 import android.content.SharedPreferences
 import com.swonal.kiosk.model.CableData
+import com.swonal.kiosk.model.SetLog
 import com.swonal.kiosk.model.SetPlan
 import com.swonal.kiosk.model.SwonalJson
 import com.swonal.kiosk.model.TelemetryFrame
@@ -333,9 +334,28 @@ class RepAdjustRepositoryTest {
         restAfterASet(1)
         withTimeout(5000) { while (repo.uiStateFlow.value.restOverSeconds == null) delay(20) }
         repo.localEngine.setRestTimerEnabled(repo.uiStateFlow.value.activeUser!!.id, false)
+        val logged = repo.committedSetCountForTest()
         repo.logCompletedSet(6)
+        withTimeout(5000) { while (repo.committedSetCountForTest() == logged) delay(20) }
         withTimeout(5000) { while (repo.uiStateFlow.value.restOverSeconds != null) delay(20) }
         assertEquals(0, repo.uiStateFlow.value.restSecondsRemaining)
+    }
+
+    @Test
+    fun `a set logged on a phone ends the count up`() = withRepo {
+        restAfterASet(1)
+        withTimeout(5000) { while (repo.uiStateFlow.value.restOverSeconds == null) delay(20) }
+        fun loggedIn(sessionId: String) = repo.handleServerMessageForTest(
+            WsInboundMessage.SetLogged(
+                SetLog(id = "s-phone", sessionId = sessionId, userId = "u-alex", exerciseId = calfId, setNumber = 2, weightLb = 20.0, repsCompleted = 6),
+                newPr = false,
+                totalVolume = 120.0
+            )
+        )
+        loggedIn("another-workout")
+        assertNotNull(repo.uiStateFlow.value.restOverSeconds)
+        loggedIn(repo.uiStateFlow.value.sessionState.activeSessionId!!)
+        assertNull(repo.uiStateFlow.value.restOverSeconds)
     }
 
     @Test

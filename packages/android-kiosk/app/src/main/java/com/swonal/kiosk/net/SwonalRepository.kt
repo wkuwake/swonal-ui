@@ -3320,6 +3320,8 @@ class SwonalRepository(
             is WsInboundMessage.SetLogged -> {
                 _setsLoggedFlow.update { it + 1 }
                 val current = _uiStateFlow.value
+                // A rest that ran out stops counting up, as after a set logged here
+                if (msg.setLog.sessionId == current.sessionState.activeSessionId) endRestOver()
                 if (SetRepTracker.isLoggedForCurrentSet(
                         msg.setLog.sessionId, msg.setLog.exerciseId,
                         current.sessionState.activeSessionId, current.activeExercise?.id
