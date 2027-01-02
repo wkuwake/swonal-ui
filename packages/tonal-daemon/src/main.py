@@ -23,7 +23,7 @@ except ImportError:
     yaml = None
 
 from src.ble_handles import BLEHandleManager
-from src.motor_bridge import ModeSwitchEngageRefused
+from src.motor_bridge import EngageHeldByAppRefused, ModeSwitchEngageRefused
 from src.librespot_bridge import LibrespotBridge
 from src.mode_switcher import ModeSwitcher
 from src.motor_bridge import (
@@ -547,7 +547,7 @@ def _load_applied_reply(command: str, data: dict) -> str:
     )
 
 
-def _engage_refused_reply(command: str, exc: ModeSwitchEngageRefused) -> str:
+def _engage_refused_reply(command: str, exc: "ModeSwitchEngageRefused | EngageHeldByAppRefused") -> str:
     return json.dumps(
         {"type": "error", "code": exc.code, "command": command, "message": str(exc)}
     )
@@ -608,7 +608,7 @@ async def websocket_endpoint(websocket: WebSocket):
             elif msg_type == "toggle_weight":
                 try:
                     await motor.toggle_resistance()
-                except ModeSwitchEngageRefused as exc:
+                except (ModeSwitchEngageRefused, EngageHeldByAppRefused) as exc:
                     logger.warning("WebSocket %s refused: %s", msg_type, exc)
                     await websocket.send_text(_engage_refused_reply(msg_type, exc))
                 except (RuntimeError, OSError) as exc:
@@ -618,7 +618,7 @@ async def websocket_endpoint(websocket: WebSocket):
             elif msg_type == "enable_weight":
                 try:
                     await motor.enable_resistance()
-                except ModeSwitchEngageRefused as exc:
+                except (ModeSwitchEngageRefused, EngageHeldByAppRefused) as exc:
                     logger.warning("WebSocket %s refused: %s", msg_type, exc)
                     await websocket.send_text(_engage_refused_reply(msg_type, exc))
                 except (RuntimeError, OSError) as exc:
@@ -681,10 +681,11 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.send_text(json.dumps(reply))
             elif msg_type == "hold_button_engage":
                 # Opt-in: while held, handle / bar button presses can't engage (the app owes the
-                # next step's load). Weight-off presses and app engages are never held. In memory
+                # next step's load); with every_engage, no app's enable / toggle can either (the
+                # kiosk's load dial isn't on screen). Weight off is never held. In memory
                 # only; the kiosk sends its current value again after every (re)connect.
                 try:
-                    motor.set_button_engage_hold(data.get("held"))
+                    motor.set_button_engage_hold(data.get("held"), data.get("every_engage", False))
                 except ValueError as exc:
                     await websocket.send_text(
                         json.dumps({"type": "error", "command": msg_type, "message": str(exc)})

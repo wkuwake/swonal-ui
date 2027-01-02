@@ -1232,7 +1232,7 @@ class SwonalRepository(
 
     init {
         // As [dialHidden] starts out
-        if (prefs.startsLow) localDaemon.setButtonEngageHold(true)
+        if (prefs.startsLow) localDaemon.setButtonEngageHold(true, everyEngage = true)
         // From the first socket on: a load this kiosk sent with require_disengaged can be refused.
         localDaemon.onLoadRefused = { ws, command, code -> handleLoadRefusal(ws, viaLocal = true, command, code) }
     }
@@ -2109,6 +2109,13 @@ class SwonalRepository(
      * phone and not a Smart Handle / Bar button ([updateButtonEngageHoldLocked]). WEIGHT OFF always works.
      */
     private val dialHidden: Boolean get() = !dialShown && prefs.startsLow
+
+    /**
+     * With [SwonalPreferences.startsLow], until the launch restore sent the lowest weight or was given up: the motor can
+     * still have the weight from before the app closed, so nothing turns it on. From the send on, the weight's own hold does.
+     */
+    private val launchLowPending: Boolean
+        get() = prefs.startsLow && (!launchSettingsRestored.get() || launchRestoreInFlight.get())
 
     /** The screen shows the load dial with nothing over it, or not. Only counts with [SwonalPreferences.startsLow]. */
     fun setDialOnScreen(shown: Boolean) {
@@ -5146,6 +5153,10 @@ class SwonalRepository(
             _effectsFlow.tryEmit(KioskEffect.ShowMessage(WEIGHT_ON_NEEDS_DIAL))
             return
         }
+        if (launchLowPending) {
+            _effectsFlow.tryEmit(KioskEffect.ShowMessage(LOWEST_WEIGHT_NOT_LOADED))
+            return
+        }
         if (engageBlockedWhileAsleep) {
             _effectsFlow.tryEmit(KioskEffect.ShowMessage("Tonal is asleep. Tap the screen to wake it, then engage weight."))
             return
@@ -5203,7 +5214,7 @@ class SwonalRepository(
         val engaged = synchronized(frameAdmissionLock) { synchronized(telemetryLock) {
             owedRemote = remoteAttachmentHoldsEngageLocked()
             offTonalAtAdmission = offTonalShown()
-            dialHiddenAtAdmission = dialHidden
+            dialHiddenAtAdmission = dialHidden || launchLowPending
             owedRemote == null && !offTonalAtAdmission && !dialHiddenAtAdmission && motorAccessoryGate.engageAfterFlush { held, route ->
                 // The socket is picked first and the checks apply to it: a local connection that opened
                 // after the check above (onOpen doesn't take frameAdmissionLock) must have reconciled its
@@ -5225,7 +5236,7 @@ class SwonalRepository(
         if (dialHiddenAtAdmission) {
             // No engage went out: this tap no longer counts as one.
             lastEnableTapMs.compareAndSet(now, prevTap)
-            _effectsFlow.tryEmit(KioskEffect.ShowMessage(WEIGHT_ON_NEEDS_DIAL))
+            _effectsFlow.tryEmit(KioskEffect.ShowMessage(if (dialHidden) WEIGHT_ON_NEEDS_DIAL else LOWEST_WEIGHT_NOT_LOADED))
             return
         }
         if (offTonalAtAdmission) {
@@ -6326,8 +6337,10 @@ class SwonalRepository(
         val step = remoteStepLoad
         if (step != null && step.owing && setRepTracker.countedReps > 0) step.holdsButton = true
         // An AUTO step whose weight isn't known holds for as long as it is current, its carried weight shown or not.
+        val everyEngage = dialHidden || launchLowPending
         localDaemon.setButtonEngageHold(
-            dialHidden || step != null && step.holdsButton && (step.owing || !step.weightShown || step.weightUnknown)
+            everyEngage || step != null && step.holdsButton && (step.owing || !step.weightShown || step.weightUnknown),
+            everyEngage = everyEngage
         )
     }
 
@@ -10807,6 +10820,7 @@ class SwonalRepository(
                 maybeRestoreSettingsOnLaunch()
             } finally {
                 launchRestoreInFlight.set(false)
+                if (prefs.startsLow) synchronized(telemetryLock) { updateButtonEngageHoldLocked() }
             }
         }
     }
@@ -10904,7 +10918,7 @@ class SwonalRepository(
             beforeLatestExercisePrefReadForTest?.invoke()
             localEngine.getLatestExercisePref(uid)
         }
-        if (read.isFailure) {
+        if (read.isFailure && !prefs.startsLow) {
             // Not "nothing remembered": the restore stays pending, and a weight-off frame retries it once
             // the backoff has passed, so a read that keeps failing isn't retried on every frame
             launchRestoreRetryAtMs = monotonicNowMs() + launchRestoreRetryMs
@@ -10950,14 +10964,16 @@ class SwonalRepository(
                     ?.takeIf { it.remembered }?.let(::startLow)
                 if (startsLow && settings == null) {
                     restoredId = now.activeExerciseId
-                    return@send sentUnlessMotorExpected(sendLowest().result).also { sent = it } == MotorSend.SENT
+                    return@send sentUnlessMotorExpected(sendLifterWeight(uid) { sendLowest() }.result).also { sent = it } == MotorSend.SENT
                 }
                 if (exercise == null || settings == null) {
                     nothingToSend = true
                     return@send false
                 }
                 restoredId = exercise.id
-                sendAttachmentAndWeight(now.accessoryFor(exercise, null, uid), loadFor = exercise.id) { sendFreeLiftLoad(settings) }
+                sendAttachmentAndWeight(now.accessoryFor(exercise, null, uid), loadFor = exercise.id) {
+                    if (startsLow) sendLifterWeight(uid) { sendFreeLiftLoad(settings) } else sendFreeLiftLoad(settings)
+                }
                     .also { sent = it } == MotorSend.SENT
             },
             change = {
@@ -11102,7 +11118,9 @@ class SwonalRepository(
                         switchLoadWait = SwitchLoadWait(user.name, monotonicNowMs() + switchLoadWaitMs, dialLoadSeq.get())
                         // Their own weight follows once their records are read. Until then the lowest, so turning the
                         // weight on meanwhile never starts them at the last lifter's.
-                        if (prefs.startsLow && workInWeight == null && !isWeightCurrentlyEngaged()) sendLowest(owedIfLinkLost = true)
+                        if (prefs.startsLow && workInWeight == null && !isWeightCurrentlyEngaged()) {
+                            sendLifterWeight(userId) { sendLowest(owedIfLinkLost = true) }
+                        }
                     }
                     // A Companion's step load for the previous lifter ends with the switch, not on the next frame:
                     // with none between, a switch back would otherwise find it theirs again and send it.
@@ -15775,6 +15793,7 @@ class SwonalRepository(
         const val STEP_LOAD_PENDING = "STEP_LOAD_PENDING"
 
         /** Weight On asked for while the dial isn't on screen ([setDialOnScreen]). */
+        const val LOWEST_WEIGHT_NOT_LOADED = "Loading the lowest weight first. Try again in a moment."
         const val WEIGHT_ON_NEEDS_DIAL = "Go to the load dial first. The weight only comes on there."
         /** safety_event reason for a button engage the daemon held while an off-Tonal exercise is shown (off_tonal_step, see syncOffTonalHoldLocked). */
         const val OFF_TONAL_STEP = "OFF_TONAL_STEP"

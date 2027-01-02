@@ -746,6 +746,21 @@ class OffTonalStepRefused(ButtonEngageHeld):
         )
 
 
+class EngageHeldByAppRefused(RuntimeError):
+    """An app's enable / toggle asked to engage while the kiosk holds every engage.
+
+    Raised while the kiosk has said, with ``set_button_engage_hold(True, every_engage=True)``, that
+    nothing may turn the weight on (its load dial isn't on screen), so an engage that doesn't pass
+    through the kiosk (a phone's, relayed by server-app) is held too. A button press meets the
+    hold as StepLoadPendingRefused. Turning the weight off is never refused.
+    """
+
+    code = "ENGAGE_HELD"
+
+    def __init__(self) -> None:
+        super().__init__("Refused: Weight On only works while the Tonal shows its load dial")
+
+
 class DisengageOnRetiredLinkError(RuntimeError):
     """A disengage write returned after its link was retired (link loss, or a release to Stock
     mode): it says nothing about the current link, so it never counts as off."""
@@ -2074,6 +2089,8 @@ class MotorBridge:
         # load, so a handle / bar button press can't engage. In memory only: a daemon restart
         # clears it, and the kiosk sends its current value again after every (re)connect.
         self.step_load_hold = False
+        # With step_load_hold: an app's own enable / toggle can't engage either (EngageHeldByAppRefused).
+        self.every_engage_held = False
         # Opt-in (set_off_tonal_step, WS off_tonal_step): an app shows a step done off the Tonal,
         # so a handle / bar button press can't engage. Its own flag, set and cleared apart from
         # step_load_hold. In memory only, like it: the kiosk sends it again on every connection.
@@ -4476,6 +4493,8 @@ class MotorBridge:
         if self._maintenance_lock_active():
             raise RuntimeError("Cannot enable resistance: system update maintenance lock active")
         self._check_engage_block()
+        if not from_button:
+            self._check_app_engage_allowed()
         if self.state == "FAULT":
             raise RuntimeError("Cannot enable resistance: Motor controller in FAULT state")
         if self.state == "STOCK_MODE":
@@ -4511,9 +4530,11 @@ class MotorBridge:
             # switch.
             self._check_engage_block()
             # Nor does an app's hold (an off-Tonal step shown meanwhile): a button press it holds
-            # now isn't engaged either. An app's own enable is never held.
+            # now isn't engaged either. An app's own enable is held only by a hold of every engage.
             if from_button:
                 self._check_button_engage_allowed()
+            else:
+                self._check_app_engage_allowed()
             if self._profile_echo.state == PROFILE_ECHO_MISMATCH:
                 # Report only (see _ProfileEchoTracker): the engage goes ahead.
                 logger.warning(
@@ -4597,6 +4618,7 @@ class MotorBridge:
             raise RuntimeError("Cannot enable resistance: motor board link lost (reconnecting)")
         self._refuse_engage_while_lock_unread()  # at once, not after waiting for the lock
         self._check_engage_block()
+        self._check_app_engage_allowed()
         epoch = self._off_epoch
         async with self._cmd_lock:
             self._refuse_enable_after_weight_off(epoch)
@@ -5417,6 +5439,7 @@ class MotorBridge:
                         held = self._button_engage_held_now() or held
                         held.off_not_confirmed = await self._disengage_after_held_press_unlocked()
                     raise held
+            self._check_app_engage_allowed()
             self._refuse_engage_while_lock_unread()  # an engage; turning off is never refused
         epoch = self._off_epoch
         # A press meant as WEIGHT OFF stays one: it may take the bypass even if a cutoff turned the
@@ -5973,18 +5996,27 @@ class MotorBridge:
             return ButtonEngageRefused(expected, self.active_accessory)
         return None
 
-    def set_button_engage_hold(self, held: object) -> None:
+    def _check_app_engage_allowed(self) -> None:
+        """Raise EngageHeldByAppRefused while the kiosk holds every engage (every_engage_held)."""
+        if self.every_engage_held:
+            raise EngageHeldByAppRefused()
+
+    def set_button_engage_hold(self, held: object, every_engage: object = False) -> None:
         """Hold (True) or release (False) handle / bar button engages while an app owes a step load.
 
         Opt-in: without a hold (or a declared attachment, see set_expected_accessory) button
         presses engage as before. Applied at once, so a press already waiting for the command
         lock is held by it too (it checks again under the lock). Changes no weight, mode or
         attachment: a press that turns the weight off, and an app's own ``toggle_weight`` /
-        ``enable_weight``, are never held. In memory only. Anything but a bool raises ValueError
-        and leaves the hold unchanged.
+        ``enable_weight``, are never held. With ``every_engage`` (the kiosk's load dial isn't on
+        screen) an app's ``toggle_weight`` / ``enable_weight`` that would turn the weight on is
+        held too (EngageHeldByAppRefused); weight off never is. In memory only. Anything but a
+        bool raises ValueError and leaves the hold unchanged.
         """
         if not isinstance(held, bool):
             raise ValueError("held must be true or false")
+        if not isinstance(every_engage, bool):
+            raise ValueError("every_engage must be true or false")
         if held != self.step_load_hold:
             logger.info(
                 "Button engage hold %s -> %s (weight %s)",
@@ -5993,6 +6025,7 @@ class MotorBridge:
                 "on" if self.weight_enabled else "off",
             )
         self.step_load_hold = held
+        self.every_engage_held = held and every_engage
 
     def _check_engage_block(self) -> None:
         """Raise ModeSwitchEngageRefused while begin_engage_block() holds engages."""
@@ -6299,6 +6332,7 @@ class MotorBridge:
             or self.step_load_hold
             or self.off_tonal_step_held,
             "step_load_hold": self.step_load_hold,
+            "every_engage_held": self.every_engage_held,
             "off_tonal_step": self.off_tonal_step_held,
             "weight_enabled": self.weight_enabled,
             "persisted": self._expected_persisted,

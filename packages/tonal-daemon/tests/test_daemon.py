@@ -25,6 +25,7 @@ from src.motor_bridge import (
     MSG_COLUMN_ROTATION,
     ButtonEngageHeld,
     ButtonEngageRefused,
+    EngageHeldByAppRefused,
     ModeSwitchEngageRefused,
     MotorBridge,
     MotorLoadRefused,
@@ -6340,6 +6341,7 @@ async def test_button_engage_refused_while_expected_attachment_differs(monkeypat
         "button_engage_held": True,
         "step_load_hold": False,
         "off_tonal_step": False,
+        "every_engage_held": False,
         "weight_enabled": False,
         "persisted": None,  # --mock with no file configured
         "superseded": False,
@@ -6533,6 +6535,41 @@ async def test_off_tonal_step_never_holds_weight_off_or_an_app_engage(monkeypatc
     # The hold is for button presses only: an app refuses its own Weight On on such a step.
     assert await bridge.toggle_resistance() is True
     await bridge.disable_resistance()
+
+
+@pytest.mark.asyncio
+async def test_a_hold_of_every_engage_holds_an_app_too_but_never_weight_off(monkeypatch):
+    bridge = MotorBridge(make_test_config(mock_mode=True))
+    bridge.set_button_engage_hold(True)
+    assert await bridge.toggle_resistance() is True  # a step load's hold is for presses only
+    bridge.set_button_engage_hold(True, every_engage=True)
+    assert await bridge.toggle_resistance() is False  # weight off is never held
+    for engage in (bridge.enable_resistance, bridge.toggle_resistance):
+        with pytest.raises(EngageHeldByAppRefused):
+            await engage()
+        assert bridge.weight_enabled is False
+    broadcasts = await _press_button(monkeypatch, bridge)
+    assert bridge.weight_enabled is False
+    assert broadcasts[0]["reason"] == "STEP_LOAD_PENDING"
+    with pytest.raises(ValueError):
+        bridge.set_button_engage_hold(False, every_engage="true")
+    assert bridge.every_engage_held is True  # unchanged
+    await bridge.disable_resistance()
+    bridge.set_button_engage_hold(False, every_engage=True)  # released: nothing stays held
+    await bridge.enable_resistance()
+    assert bridge.weight_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_a_hold_of_every_engage_that_lands_while_an_enable_waits_holds_it():
+    bridge = MotorBridge(make_test_config(mock_mode=True))
+    async with bridge._cmd_lock:
+        waiting = asyncio.ensure_future(bridge.enable_resistance())
+        await asyncio.sleep(0)
+        bridge.set_button_engage_hold(True, every_engage=True)
+    with pytest.raises(EngageHeldByAppRefused):
+        await waiting
+    assert bridge.weight_enabled is False
 
 
 @pytest.mark.asyncio

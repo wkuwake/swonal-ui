@@ -53,10 +53,11 @@ class StartsLowTest {
         .filter { it["type"]?.jsonPrimitive?.content == "set_weight" }
         .map { it["weight_lb"]!!.jsonPrimitive.double }
 
-    private fun CoachRepoHarness.lastHold(): Boolean? = commands()
+    private fun CoachRepoHarness.lastHoldCommand() = commands()
         .map { SwonalJson.parseToJsonElement(it).jsonObject }
         .lastOrNull { it["type"]?.jsonPrimitive?.content == "hold_button_engage" }
-        ?.get("held")?.jsonPrimitive?.boolean
+
+    private fun CoachRepoHarness.lastHold(): Boolean? = lastHoldCommand()?.get("held")?.jsonPrimitive?.boolean
 
     private suspend fun CoachRepoHarness.remember(user: String, exercise: String, lb: Double) {
         repo.localEngine.saveExercisePref(ExercisePref(user, exercise, lb))
@@ -77,6 +78,16 @@ class StartsLowTest {
             sendLocalFrame(lb)
             Thread.sleep(20)
             repo.weightOffConfirmedForTest()
+        }
+    }
+
+    /** [online] with the launch's lowest weight on the motor: what it held the weight for is over. */
+    private suspend fun CoachRepoHarness.opened() {
+        online(5.0)
+        until("the launch weight is settled") {
+            sendLocalFrame(5.0)
+            Thread.sleep(20)
+            repo.launchRestoreSettledForTest() && repo.weightOffConfirmedForTest()
         }
     }
 
@@ -223,11 +234,13 @@ class StartsLowTest {
     @Test
     fun `nothing turns the weight on until the dial shows, and WEIGHT OFF always works`() = low {
         repo.markUiHeartbeat(true)
+        opened()
         repo.setDialOnScreen(true)
-        until("buttons free") { lastHold() == false }
+        until("buttons free") { sendLocalFrame(5.0); lastHold() == false }
         repo.setDialOnScreen(false)
         until("buttons held") { lastHold() == true }
-        online()
+        assertEquals(true, lastHoldCommand()?.get("every_engage")?.jsonPrimitive?.boolean, "a phone's through server-app too")
+        online(5.0)
         repo.toggleWeight()
         repo.setWeightEnabled(true)
         awaitMessage(SwonalRepository.WEIGHT_ON_NEEDS_DIAL)
@@ -238,16 +251,35 @@ class StartsLowTest {
         clear()
         repo.setDialOnScreen(true)
         until("buttons free") { lastHold() == false }
-        online()
+        online(5.0)
         repo.toggleWeight()
         awaitCommand("enable_weight")
     }
 
     @Test
+    fun `nothing turns the weight on before the app has loaded the lowest`() = low {
+        repo.markUiHeartbeat(true)
+        repo.setDialOnScreen(true)
+        repo.start()
+        repo.toggleWeight()
+        settle()
+        assertFalse("enable_weight" in commandTypes(), "${commandTypes()}")
+        assertTrue(lastHold() != false, "the hold made as the app opened was let go: ${commands()}")
+        online(20.0)
+        until("the lowest went out") { weights().lastOrNull() == 5.0 }
+        settle()
+        sendLocalFrame(20.0)
+        settle()
+        assertTrue(lastHold() != false, "the motor still has 20 lb: ${commands()}")
+        until("free once the motor has it") { sendLocalFrame(5.0); Thread.sleep(20); lastHold() == false }
+    }
+
+    @Test
     fun `turned on or off, it holds from the next moment`() = low {
         repo.markUiHeartbeat(true)
+        opened()
         assertTrue(repo.setStartsLow(false))
-        until("buttons free") { lastHold() == false }
+        until("buttons free") { sendLocalFrame(5.0); lastHold() == false }
         assertTrue(repo.setStartsLow(true))
         until("buttons held again") { lastHold() == true }
     }
@@ -270,7 +302,7 @@ class StartsLowTest {
     @Test
     fun `the dial going away as the weight is asked for stops it`() = low {
         repo.setDialOnScreen(true)
-        online()
+        opened()
         repo.afterEngageAdmissionCheckForTest = { repo.setDialOnScreen(false) }
         repo.toggleWeight()
         awaitMessage(SwonalRepository.WEIGHT_ON_NEEDS_DIAL)

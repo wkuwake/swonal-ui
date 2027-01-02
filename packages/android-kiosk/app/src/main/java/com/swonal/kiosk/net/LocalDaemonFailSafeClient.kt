@@ -335,6 +335,8 @@ class LocalDaemonFailSafeClient(
     private var declaredAccessory: String? = null
     private var accessoryDeclared = false
     private var buttonEngageHeld = false
+    /** With [buttonEngageHeld]: an app's own enable is held too, a phone's through server-app included. */
+    private var everyEngageHeld = false
     /** The socket a hold value last went out on (guarded by [expectationLock]): see [sendHoldOnce]. */
     private var holdSentOn: WebSocket? = null
     /** The off-Tonal step hold last set with [setOffTonalStep]; replayed as the button-engage hold is. */
@@ -730,12 +732,13 @@ class LocalDaemonFailSafeClient(
      * by an earlier connection or kiosk process is cleared as soon as this one answers (until then it
      * stays: the daemon keeps it across a disconnect). Cheap when unchanged: called on every
      * telemetry frame. Fire and forget: nothing waits for a reply, and a daemon without the command
-     * ignores it.
+     * ignores it. [everyEngage]: an app's enable that doesn't come through this kiosk is refused as well.
      */
-    fun setButtonEngageHold(held: Boolean) {
+    fun setButtonEngageHold(held: Boolean, everyEngage: Boolean = false) {
         synchronized(expectationLock) {
-            if (buttonEngageHeld == held) return
+            if (buttonEngageHeld == held && everyEngageHeld == (held && everyEngage)) return
             buttonEngageHeld = held
+            everyEngageHeld = held && everyEngage
             val ws = currentSocket() ?: return
             if (sendOn(ws, holdButtonEngagePayload(held))) holdSentOn = ws
         }
@@ -744,6 +747,7 @@ class LocalDaemonFailSafeClient(
     private fun holdButtonEngagePayload(held: Boolean): JsonObject = buildJsonObject {
         put("type", HOLD_BUTTON_ENGAGE)
         put("held", held)
+        if (held && everyEngageHeld) put("every_engage", true)
     }
 
     /**

@@ -731,7 +731,7 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         }
         prefsCard.addView(lowRow)
         prefsCard.addView(makeRowNote(
-            "On, for everyone on this Tonal: the weight starts at the lowest when the app opens, for another lifter and for a Free Lift exercise. A routine still loads its own weights. The weight only comes on while the load dial is on screen, not with a menu open. WEIGHT OFF always works."
+            "On, for everyone on this Tonal: the weight starts at the lowest when the app opens, for another lifter and for a Free Lift exercise. A routine still loads its own weights. The weight only comes on while the load dial is on screen with nothing over it. WEIGHT OFF always works."
         ))
 
         // Silent Mode (per profile, kiosk-only, Off by default): holds the Tonal's device volume at 0.

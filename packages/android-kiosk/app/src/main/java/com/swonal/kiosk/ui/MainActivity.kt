@@ -349,7 +349,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         app = application as SwonalApp
-        screenSleepController = ScreenSleepController(this).also { it.attach() }
+        screenSleepController = ScreenSleepController(this) { syncDialOnScreen() }.also { it.attach() }
         binding = ActivityKioskBinding.inflate(layoutInflater)
         screenStyle = WorkoutScreenStyle.of(app.prefs.workoutScreenLayoutId)
         screen = WorkoutScreenArranger.arrange(binding) {
@@ -628,7 +628,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Where the weight may come on ([com.swonal.kiosk.net.SwonalRepository.setDialOnScreen]). */
     private fun syncDialOnScreen() = app.repository.setDialOnScreen(
-        onScreen && overDial.isEmpty() && binding.mediaStageOverlay.visibility != View.VISIBLE
+        onScreen && overDial.isEmpty() && !screenSleepController.isSleepingOrWarning && binding.mediaStageOverlay.visibility != View.VISIBLE
     )
 
     override fun onStart() {

@@ -61,7 +61,11 @@ import kotlinx.coroutines.launch
  * [sleepNow] (Quick Preferences → Power → Sleep) turns weight off and blanks the screen the
  * same way on demand, whatever the timeout setting is, and wakes on the same rules.
  */
-class ScreenSleepController(private val activity: AppCompatActivity) {
+class ScreenSleepController(
+    private val activity: AppCompatActivity,
+    /** The sleep warning or the blank screen came up, or is gone ([overlayShown]). */
+    private val onOverlayChanged: () -> Unit = {}
+) {
 
     private val app: SwonalApp
         get() = activity.application as SwonalApp
@@ -303,12 +307,14 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
             it.update(secondsLeft)
             runCatching { it.show() }
         }
+        onOverlayChanged()
     }
 
     private fun dismissWarning() {
         val dlg = warningDialog ?: return
         warningDialog = null
         runCatching { if (dlg.isShowing) dlg.dismiss() }
+        onOverlayChanged()
     }
 
     private fun blankScreen() {
@@ -321,6 +327,7 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
             return
         }
         engageGate.overlayShown()
+        onOverlayChanged()
         ScreenBacklight.sleep(activity, enabled = app.prefs.screenSleepBacklightOff)
     }
 
@@ -342,6 +349,7 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
         ScreenBacklight.wake {
             runCatching { if (overlay.isShowing) overlay.dismiss() }
             engageGate.overlayDismissed(token)
+            onOverlayChanged()
         }
         IdleActivityTracker.noteActivity()
     }
