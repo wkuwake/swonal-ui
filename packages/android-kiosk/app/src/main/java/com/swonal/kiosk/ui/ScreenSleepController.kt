@@ -247,10 +247,10 @@ class ScreenSleepController(
             ScreenSleepPolicy.Decision.Sleep -> {
                 if (blankOverlay != null) return
                 val warned = warningDialog?.isShowing == true
+                // Blank first: between the two, the load dial would count as on screen for a moment.
+                if (warned) blankScreen()
                 dismissWarning()
-                if (warned) {
-                    blankScreen()
-                } else {
+                if (!warned) {
                     // Never blank the screen without the countdown having been on screen
                     // (e.g. the dialog failed to show, or the main thread stalled through it).
                     IdleActivityTracker.noteActivity()
